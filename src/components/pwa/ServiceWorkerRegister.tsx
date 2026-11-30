@@ -18,6 +18,20 @@ export default function ServiceWorkerRegister() {
   useEffect(() => {
     if (typeof window === "undefined" || !("serviceWorker" in navigator)) return;
 
+    // Skip Service Worker inside Telegram Mini App routes (/tg/*) or embedded Telegram WebView to avoid Huawei WebView SW hangs
+    const path = window.location.pathname || "";
+    const isTelegramMiniApp =
+      path.startsWith("/tg") ||
+      Boolean((window as any).TelegramWebviewProxy) ||
+      window.location.search.includes("tg=1");
+    if (isTelegramMiniApp) {
+      navigator.serviceWorker
+        .getRegistrations()
+        .then((regs) => Promise.all(regs.map((r) => r.unregister())))
+        .catch(() => {});
+      return;
+    }
+
     // On localhost / 127.0.0.1, unregister any old Service Worker and wipe CacheStorage so dev chunks are never stale
     if (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1") {
       const hadController = Boolean(navigator.serviceWorker.controller);

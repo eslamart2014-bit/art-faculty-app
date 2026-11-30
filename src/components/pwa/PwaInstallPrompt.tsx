@@ -18,7 +18,10 @@ export default function PwaInstallPrompt() {
       pathname?.startsWith("/student-portal") ||
       pathname?.startsWith("/system") ||
       pathname?.startsWith("/tg");
-    const isFacultyLogged = Boolean(localStorage.getItem("cached_profile"));
+    let isFacultyLogged = false;
+    try {
+      isFacultyLogged = Boolean(localStorage.getItem("cached_profile"));
+    } catch {}
     if (isStudentPath || !isFacultyLogged) {
       setShowPrompt(false);
       return;

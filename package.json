@@ -4,9 +4,17 @@
   "private": true,
   "scripts": {
     "dev": "next dev",
-    "build": "next build",
+    "build": "next build && node scripts/downlevel-chunks.mjs",
     "start": "next start"
   },
+  "browserslist": [
+    "chrome >= 65",
+    "android >= 65",
+    "safari >= 12",
+    "ios_saf >= 12",
+    "edge >= 79",
+    "firefox >= 68"
+  ],
   "dependencies": {
     "@supabase/ssr": "^0.12.4",
     "@supabase/supabase-js": "^2.112.3",

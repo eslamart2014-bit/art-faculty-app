@@ -6,10 +6,25 @@ const nextConfig: NextConfig = {
 
   async headers() {
     return [
+      // Allow Telegram Mini Apps (Android/Huawei WebView, Telegram Desktop, Telegram Web) to frame /tg/* and /system
+      {
+        source: '/((?!tg/|tg$|system|system/).*)',
+        headers: [
+          { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
+        ],
+      },
+      {
+        source: '/(tg|tg/.*|system|system/.*)',
+        headers: [
+          {
+            key: 'Content-Security-Policy',
+            value: "frame-ancestors 'self' https://*.telegram.org https://web.telegram.org https://webk.telegram.org https://weba.telegram.org",
+          },
+        ],
+      },
       {
         source: '/(.*)',
         headers: [
-          { key: 'X-Frame-Options', value: 'SAMEORIGIN' },
           { key: 'X-Content-Type-Options', value: 'nosniff' },
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
           { key: 'X-XSS-Protection', value: '1; mode=block' },

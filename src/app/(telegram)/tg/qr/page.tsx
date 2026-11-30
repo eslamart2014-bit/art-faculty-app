@@ -224,7 +224,7 @@ export default function TelegramQrLookupPage() {
 
   return (
     <>
-      <Script src="https://telegram.org/js/telegram-web-app.js" strategy="beforeInteractive" />
+      <Script src="https://telegram.org/js/telegram-web-app.js" strategy="lazyOnload" />
       <div
         dir="rtl"
         style={{

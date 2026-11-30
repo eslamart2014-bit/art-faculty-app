@@ -24,11 +24,16 @@ export function getOrCreateDeviceInfo(): DeviceInfo {
     };
   }
 
-  // استخراج أو توليد معرف الجهاز الدائم
-  let deviceId = localStorage.getItem('fania_device_id');
-  if (!deviceId) {
-    deviceId = 'dev_' + Math.random().toString(36).substring(2, 11) + '_' + Date.now().toString(36);
-    localStorage.setItem('fania_device_id', deviceId);
+  // استخراج أو توليد معرف الجهاز الدائم (محمي ضد قيود التخزين في متصفحات هواوي وWebView)
+  let deviceId = '';
+  try {
+    deviceId = localStorage.getItem('fania_device_id') || '';
+    if (!deviceId) {
+      deviceId = 'dev_' + Math.random().toString(36).substring(2, 11) + '_' + Date.now().toString(36);
+      localStorage.setItem('fania_device_id', deviceId);
+    }
+  } catch {
+    deviceId = 'dev_mem_' + Math.random().toString(36).substring(2, 11);
   }
 
   const userAgent = navigator.userAgent || '';

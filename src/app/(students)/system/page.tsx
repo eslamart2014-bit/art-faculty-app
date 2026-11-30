@@ -774,14 +774,24 @@ export default function SystemPage() {
             } catch {}
           }
         };
+        if ((window as any).TelegramWebviewProxy?.postEvent) {
+          try {
+            (window as any).TelegramWebviewProxy.postEvent("web_app_ready", "");
+            (window as any).TelegramWebviewProxy.postEvent("web_app_expand", "");
+          } catch {}
+        }
         if ((window as any).Telegram?.WebApp) {
           initTgWebApp();
         } else if (!document.querySelector('script[src*="telegram-web-app.js"]')) {
-          const s = document.createElement("script");
-          s.src = "https://telegram.org/js/telegram-web-app.js";
-          s.async = true;
-          s.onload = initTgWebApp;
-          document.head.appendChild(s);
+          setTimeout(() => {
+            try {
+              const s = document.createElement("script");
+              s.src = "https://telegram.org/js/telegram-web-app.js";
+              s.async = true;
+              s.onload = initTgWebApp;
+              document.head.appendChild(s);
+            } catch {}
+          }, 1500);
         }
       } catch {}
     }
@@ -844,13 +854,25 @@ export default function SystemPage() {
         return;
       }
 
+      let tgSessionVerified = false;
+      let storedTgId: string | null = null;
+      try {
+        tgSessionVerified = sessionStorage.getItem("fania_tg_verified") === "1";
+      } catch {}
+      try {
+        storedTgId = localStorage.getItem("fania_tg_id");
+      } catch {}
+
       const isNativeApp = isAndroidAppClient();
       const isPWA = isInstalledPWA();
       const isTelegramClient =
         !isNativeApp &&
         !isPWA &&
         (params.get("tg") === "1" ||
-          sessionStorage.getItem("fania_tg_verified") === "1" ||
+          tgSessionVerified ||
+          Boolean(storedTgId) ||
+          Boolean((window as any).TelegramWebviewProxy) ||
+          (window.location.hash || "").includes("tgWebAppData") ||
           Boolean(
             (window as any).Telegram?.WebApp?.initData ||
               (window as any).Telegram?.WebApp?.initDataUnsafe?.user?.id
@@ -881,6 +903,32 @@ export default function SystemPage() {
         }
         if (!savedSession?.student_code) savedSession = null;
         if (savedSession?.pin_code) delete savedSession.pin_code;
+      }
+
+      // إذا لم تكن هناك جلسة في localStorage لكن وصل الكود من /tg/portal عبر الرابط (حماية لأجهزة هواوي المقيدة للتخزين)
+      const urlPassedCode = typeof window !== "undefined" ? new URLSearchParams(window.location.search).get("code") : null;
+      if (!savedSession?.student_code && urlPassedCode) {
+        try {
+          const [sessR, lookR] = await Promise.all([
+            fetch(`/api/students/session?code=${encodeURIComponent(urlPassedCode)}`, { cache: "no-store", credentials: "same-origin" }),
+            fetch(`/api/students/lookup?code=${encodeURIComponent(urlPassedCode)}`, { cache: "no-store", credentials: "same-origin" })
+          ]);
+          const sessD = sessR.ok ? await sessR.json() : null;
+          const lookD = lookR.ok ? await lookR.json() : null;
+          if (sessD?.authenticated && lookD?.student) {
+            savedSession = {
+              student_code: lookD.student.student_code,
+              full_name: lookD.student.full_name,
+              academic_year: lookD.student.academic_year,
+              section: lookD.student.section,
+              status: "active"
+            };
+            try {
+              localStorage.setItem("fania_student_session", JSON.stringify(savedSession));
+              if (sessD.token) localStorage.setItem("fania_student_token", sessD.token);
+            } catch {}
+          }
+        } catch {}
       }
 
       // إذا كانت هناك جلسة محفوظة للطالب: الدخول الفوري الدائم دون تسجيل خروج تلقائي أبداً
