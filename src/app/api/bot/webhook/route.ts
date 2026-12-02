@@ -42,6 +42,8 @@ async function sendStudentWelcomeAndPinButtons(botToken: string, chatId: number 
 
   // 2. إرسال الرسالة التعريفية مع تثبيت الزرين في أسفل شاشة البوت كأزرار ثابتة دائمة (Persistent Keyboard)
   const persistentKeyboard = getStudentPersistentKeyboard(portalBaseUrl, chatId);
+  const directBrowserUrl = `${portalBaseUrl.replace(/\/$/, '')}/tg/portal?tg_id=${encodeURIComponent(String(chatId))}&tg=1`;
+  const directQrUrl = `${portalBaseUrl.replace(/\/$/, '')}/tg/qr?tg=1`;
 
   try {
     await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
@@ -52,6 +54,33 @@ async function sendStudentWelcomeAndPinButtons(botToken: string, chatId: number 
         text: STUDENT_INTRO_MESSAGE,
         parse_mode: 'HTML',
         reply_markup: persistentKeyboard,
+      }),
+    });
+
+    // 3. إرسال زر بديل يفتح في المتصفح الخارجي (Chrome) للهواتف التي يعلق فيها WebView الداخلي لتيليجرام (مثل بعض أجهزة Vivo و Huawei)
+    await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: `💡 <i>في حال استمر التحميل ولم تفتح البوابة داخل تيليجرام على هاتفك، اضغط الزر التالي لفتحها مباشرة عبر المتصفح:</i>`,
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [
+              {
+                text: '🌐 فتح البوابة عبر المتصفح الخارجي',
+                url: directBrowserUrl,
+              },
+            ],
+            [
+              {
+                text: '🪪 سحب الكيو آر كود عبر المتصفح',
+                url: directQrUrl,
+              },
+            ],
+          ],
+        },
       }),
     });
   } catch (e) {

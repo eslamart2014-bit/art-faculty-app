@@ -138,15 +138,26 @@ export function isInstalledPWA(): boolean {
     // 1. Standalone display-mode (Android WebAPK, Chrome Add to Home Screen, iOS Safari Standalone)
     const isStandaloneDisplay = typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches;
     const isIosStandalone = (window.navigator as any).standalone === true;
+
+    // Never classify Telegram Mini App or ?tg=1 external browser redirect from Telegram as an installed PWA
+    if (
+      !isStandaloneDisplay &&
+      !isIosStandalone &&
+      (window.location.search.includes('tg=1') ||
+        Boolean((window as any).TelegramWebviewProxy) ||
+        (typeof document !== 'undefined' && (document.referrer || '').toLowerCase().includes('telegram')))
+    ) {
+      return false;
+    }
     
-    // 2. Launched via WebAPK / Android home screen shortcut referrer
-    const isWebApkReferrer = typeof document !== 'undefined' && (document.referrer || '').includes('android-app://');
+    // 2. Launched via WebAPK shortcut referrer (exclude android-app://org.telegram.messenger!)
+    const ref = typeof document !== 'undefined' ? (document.referrer || '').toLowerCase() : '';
+    const isWebApkReferrer = ref.includes('android-app://') && !ref.includes('telegram');
     
-    // 3. PWA query indicators or explicit PWA storage marker
+    // 3. PWA query indicators
     const isPwaParam = window.location.search.includes('source=pwa') || window.location.search.includes('pwa=1');
-    const isPwaStored = localStorage.getItem('fania_pwa_installed') === '1' || localStorage.getItem('fania_app_mode') === 'student_pwa';
     
-    return Boolean(isStandaloneDisplay || isIosStandalone || isWebApkReferrer || isPwaParam || isPwaStored);
+    return Boolean(isStandaloneDisplay || isIosStandalone || isWebApkReferrer || isPwaParam);
   } catch (e) {}
   return false;
 }

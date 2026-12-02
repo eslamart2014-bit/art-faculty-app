@@ -18,11 +18,12 @@ function walk(dir) {
   return results;
 }
 
-// Syntax that crashes older Huawei Android System WebView (Chrome 65–88):
+// Syntax that crashes older Vivo / Huawei / Oppo Android System WebViews (Chrome 55–88):
 // - Logical assignment: ??=, ||=, &&= (Chrome 85+)
 // - Optional catch binding: catch { (Chrome 66+)
-// - Nullish coalescing / optional chaining in pre-compiled vendor code (Chrome 80+)
-const MODERN_SYNTAX_RE = /\|\|=|&&=|\?\?=|catch\s*\{|\?\.\[|\?\.\(|\?\?(?!=)/;
+// - Nullish coalescing / optional chaining (Chrome 80+)
+// - Object rest/spread: {...obj} (Chrome 60+ — Vivo Android 8.0 ships Chrome 58)
+const MODERN_SYNTAX_RE = /\|\|=|&&=|\?\?=|catch\s*\{|\?\.\[|\?\.\(|\?\?(?!=)|[,{]\s*\.\.\.[a-zA-Z_$]/;
 
 let scanned = 0;
 let downleveled = 0;
@@ -36,7 +37,7 @@ for (const filePath of walk(STATIC_DIR)) {
     fileName: path.basename(filePath),
     compilerOptions: {
       allowJs: true,
-      target: ts.ScriptTarget.ES2018,
+      target: ts.ScriptTarget.ES2017,
       module: ts.ModuleKind.ESNext,
       removeComments: false,
       sourceMap: false,
@@ -50,5 +51,5 @@ for (const filePath of walk(STATIC_DIR)) {
 }
 
 console.log(
-  `[downlevel-chunks] Scanned ${scanned} client JS chunks; downleveled ${downleveled} chunk(s) to ES2018 for Huawei/legacy WebView compatibility.`
+  `[downlevel-chunks] Scanned ${scanned} client JS chunks; downleveled ${downleveled} chunk(s) to ES2017 for Vivo/Huawei/legacy WebView compatibility.`
 );

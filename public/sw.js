@@ -1,5 +1,5 @@
-// Service Worker v4.0.2 - Next.js offline shell (authenticated routes & localhost are network-only)
-const CACHE_VERSION = 'v4.0.2';
+// Service Worker v4.0.3 - Next.js offline shell (authenticated & Telegram routes bypass SW completely)
+const CACHE_VERSION = 'v4.0.3';
 const STATIC_CACHE = 'art-edu-static-' + CACHE_VERSION;
 const DYNAMIC_CACHE = 'art-edu-dynamic-' + CACHE_VERSION;
 
@@ -129,17 +129,9 @@ self.addEventListener('fetch', event => {
   const isRSC = url.searchParams.has('_rsc') || req.headers.get('RSC') === '1';
 
   if (isNavigation || isRSC) {
+    // Let the browser's native C++ network stack handle authenticated & Telegram routes directly
+    // (Calling event.respondWith on Vivo/FuntouchOS WebView can deadlock waiting for a killed SW thread to wake up)
     if (isAuthenticatedRoute(url.pathname)) {
-      event.respondWith((async () => {
-        try {
-          return await fetch(req);
-        } catch (err) {
-          if (isRSC) {
-            return new Response('[]', { headers: { 'Content-Type': 'application/json' } });
-          }
-          return offlineHtmlResponse();
-        }
-      })());
       return;
     }
 

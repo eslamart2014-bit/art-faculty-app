@@ -75,6 +75,45 @@ const ES5_PORTAL_FALLBACK_SCRIPT = `
       btn.style.color = '#ffffff';
       btn.style.cursor = 'pointer';
 
+      // Auto-check linked tg_id in ES5 fallback if present in URL
+      try {
+        var qInit = window.location.search.substring(1).split('&');
+        var initTgId = '';
+        for (var k = 0; k < qInit.length; k++) {
+          var pair = qInit[k].split('=');
+          if (pair[0] === 'tg_id' && pair[1]) initTgId = decodeURIComponent(pair[1]);
+        }
+        if (initTgId && initTgId !== '999888777') {
+          var autoXhr = new XMLHttpRequest();
+          autoXhr.open('GET', '/api/tg/auth?tg_id=' + encodeURIComponent(initTgId), true);
+          autoXhr.onreadystatechange = function() {
+            if (autoXhr.readyState === 4 && autoXhr.status === 200) {
+              try {
+                var ad = JSON.parse(autoXhr.responseText);
+                if (ad && ad.authenticated && ad.student) {
+                  try {
+                    localStorage.setItem('fania_student_session', JSON.stringify({
+                      student_code: ad.student.student_code,
+                      full_name: ad.student.full_name,
+                      academic_year: ad.student.academic_year,
+                      section: ad.student.section,
+                      status: 'active'
+                    }));
+                    localStorage.setItem('fania_student_code', ad.student.student_code);
+                    if (ad.token) localStorage.setItem('fania_student_token', ad.token);
+                    localStorage.setItem('fania_bypass_update_notice', '1');
+                    localStorage.setItem('fania_tg_id', String(initTgId));
+                    sessionStorage.setItem('fania_tg_verified', '1');
+                  } catch (eSt) {}
+                  window.location.replace('/system?tg=1&bypass=1&web=1&code=' + encodeURIComponent(ad.student.student_code));
+                }
+              } catch (eP) {}
+            }
+          };
+          autoXhr.send();
+        }
+      } catch (eAuto) {}
+
       var lookupTimer = null;
       input.addEventListener('input', function() {
         if (window.__faniaPortalHydrated) return;
@@ -156,7 +195,7 @@ const ES5_PORTAL_FALLBACK_SCRIPT = `
                   localStorage.setItem('fania_tg_id', String(tgId));
                   sessionStorage.setItem('fania_tg_verified', '1');
                 } catch (stErr) {}
-                window.location.replace('/system?tg=1&bypass=1&web=1');
+                window.location.replace('/system?tg=1&bypass=1&web=1&code=' + encodeURIComponent(d.student.student_code));
               } else if (msgBox) {
                 msgBox.style.display = 'block';
                 msgBox.style.background = 'rgba(239, 68, 68, 0.12)';

@@ -136,7 +136,19 @@ const LEGACY_WEBVIEW_POLYFILL_SCRIPT = `
         configurable: true
       });
     }
-    // Dismiss Telegram native WebView spinner immediately on Huawei/Android/iOS/Desktop without waiting for telegram.org
+    // Unregister any old Service Worker immediately on Telegram routes before React loads (prevents Vivo/Android WebView SW startup deadlock)
+    if (
+      window.navigator &&
+      window.navigator.serviceWorker &&
+      (window.location.pathname.indexOf('/tg') === 0 || window.location.search.indexOf('tg=1') !== -1 || window.TelegramWebviewProxy)
+    ) {
+      window.navigator.serviceWorker.getRegistrations().then(function(regs) {
+        for (var r = 0; r < regs.length; r++) {
+          regs[r].unregister();
+        }
+      })['catch'](function(){});
+    }
+    // Dismiss Telegram native WebView spinner immediately on Huawei/Vivo/Android/iOS/Desktop without waiting for telegram.org
     if (window.TelegramWebviewProxy && typeof window.TelegramWebviewProxy.postEvent === 'function') {
       window.TelegramWebviewProxy.postEvent('web_app_ready', '');
       window.TelegramWebviewProxy.postEvent('web_app_expand', '');
