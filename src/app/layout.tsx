@@ -7,6 +7,7 @@ import OfflineSyncManager from "@/components/pwa/OfflineSyncManager";
 import SWRProvider from "@/components/pwa/SWRProvider";
 import ServiceWorkerRegister from "@/components/pwa/ServiceWorkerRegister";
 import GlobalHaptics from "@/components/layout/GlobalHaptics";
+import FeatureAnnouncementModal from "@/components/layout/FeatureAnnouncementModal";
 import PwaInstallPrompt from "@/components/pwa/PwaInstallPrompt";
 
 const cairo = Cairo({ subsets: ["arabic", "latin"], preload: false });
@@ -187,6 +188,7 @@ export default function RootLayout({
               <ServiceWorkerRegister />
               <OfflineSyncManager />
               {children}
+              <FeatureAnnouncementModal />
               <PwaInstallPrompt />
             </SWRProvider>
           </MaintenanceGuard>

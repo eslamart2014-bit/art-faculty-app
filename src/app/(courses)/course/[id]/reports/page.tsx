@@ -25,17 +25,20 @@ import {
   Calendar,
   Check,
   ClipboardList,
+  FileSpreadsheet,
   FileText,
   FolderKanban,
   Layers,
   Leaf,
   Printer,
   Settings,
+  Shield,
   X
 } from "lucide-react";
 import { supabase } from "@/lib/core/supabase";
 import { generatePrintableHtml } from "@/lib/courses/pdfHelper";
 import { downloadPdf } from "@/lib/courses/downloadPdf";
+import { downloadExcelFromHtml, downloadWordFromHtml } from "@/lib/courses/exportReportFiles";
 import { getTermAndWeekInfo } from "@/lib/core/termHelper";
 import { getCurrentWeekRange } from "@/lib/core/dateHelpers";
 import { getStudentTag } from "@/lib/students/studentTagsHelper";
@@ -165,20 +168,26 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         ? courseData.sections.map((s: string) => String(s).trim()) 
         : null;
 
+      const getSecFor = (s: any, cObj: any = courseData) => {
+        const ov = cObj?.student_section_overrides?.[s.id];
+        if (ov !== undefined && ov !== null && String(ov).trim() !== "") return String(ov).trim();
+        return s.section ? String(s.section).trim() : "تخلفات";
+      };
+
       const allStudents = [...studentsDataList, ...(makeupRes.data || [])]
         .filter((s: any, index: number, self: any[]) => {
           if (s.is_active === false) return false;
           if (excluded.includes(s.id)) return false;
           if (index !== self.findIndex((t) => t.id === s.id)) return false;
           if (courseSections && !makeupIds.includes(s.id)) {
-            const sSec = s.section ? String(s.section).trim() : '';
+            const sSec = getSecFor(s, courseData);
             if (!courseSections.includes(sSec)) return false;
           }
           return true;
         })
         .sort((a, b) => {
-          const secA = parseInt(a.section) || 999;
-          const secB = parseInt(b.section) || 999;
+          const secA = parseInt(getSecFor(a, courseData), 10) || 999;
+          const secB = parseInt(getSecFor(b, courseData), 10) || 999;
           if (secA !== secB) return secA - secB;
           return a.full_name.localeCompare(b.full_name, 'ar');
         });
@@ -187,7 +196,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
 
       // Initialize selected sections with all available sections by default
       const uniqueSecs = Array.from(
-        new Set(allStudents.map((s: any) => s.section ? String(s.section).trim() : 'تخلفات'))
+        new Set(allStudents.map((s: any) => getSecFor(s, courseData)))
       ).sort((a: any, b: any) => {
         const numA = parseInt(a, 10);
         const numB = parseInt(b, 10);
@@ -211,8 +220,8 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
       // Attendance
       setAttendance(allAttendance || []);
 
-      // Projects
-      const projData = courseData?.custom_week_names?.__projects__ || [];
+      // Projects (exclude archived projects so Control/Raw sums are 100% accurate!)
+      const projData = (courseData?.custom_week_names?.__projects__ || []).filter((p: any) => !p.is_archived);
       setProjects(projData);
 
       // Evaluations
@@ -360,8 +369,85 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
     return `${s.full_name}${badgeMarker}`;
   };
 
+  const getEffectiveSection = (s: any) => {
+    const ov = course?.student_section_overrides?.[s.id];
+    if (ov !== undefined && ov !== null && String(ov).trim() !== "") return String(ov).trim();
+    return s.section ? String(s.section).trim() : "تخلفات";
+  };
+
+  const countDistinctPresentWeeks = (studentId: any) => {
+    if (weeks.length > 0) {
+      let count = 0;
+      weeks.forEach((w) => {
+        const hasPresent = attendance.some((a) => {
+          if (String(a.student_id) !== String(studentId) || a.status !== "حاضر") return false;
+          if (a.date === w.key) return true;
+          if (w.start && w.end && a.date) {
+            const [ay, am, ad] = a.date.split("-").map(Number);
+            const aDate = new Date(ay, am - 1, ad, 12, 0, 0);
+            return aDate >= w.start && aDate <= w.end;
+          }
+          return false;
+        });
+        if (hasPresent) count++;
+      });
+      return count;
+    }
+    return new Set(
+      attendance
+        .filter((a) => String(a.student_id) === String(studentId) && a.status === "حاضر")
+        .map((a) => a.date)
+    ).size;
+  };
+
+  const dispatchExport = async (
+    format: "modal" | "word" | "excel",
+    filename: string,
+    title: string,
+    subtitle: string,
+    tableHtml: string,
+    orientation: "portrait" | "landscape" = "portrait",
+    customLayout: boolean = false
+  ) => {
+    if (format === "word") {
+      downloadWordFromHtml(
+        filename,
+        course?.name || "",
+        title,
+        subtitle,
+        tableHtml,
+        instructorName,
+        orientation,
+        customLayout
+      );
+      return;
+    }
+    if (format === "excel") {
+      await downloadExcelFromHtml(
+        filename,
+        course?.name || "",
+        title,
+        subtitle,
+        tableHtml,
+        instructorName,
+        orientation
+      );
+      return;
+    }
+    await downloadPdf(
+      filename,
+      course?.name || "",
+      title,
+      subtitle,
+      tableHtml,
+      instructorName,
+      orientation,
+      customLayout
+    );
+  };
+
   // --- Report 1: Detailed Attendance (Landscape & Partitioned or Compact by Section) ---
-  const printDetailedAttendance = async () => {
+  const printDetailedAttendance = async (format: "modal" | "word" | "excel" = "modal") => {
     const termInfo = await getTermAndWeekInfo();
 
     if (selectedSections.length === 0) {
@@ -371,7 +457,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
 
     // 1. Filter students by selected sections
     const targetStudents = students.filter(s => {
-      const secKey = s.section ? String(s.section).trim() : "تخلفات";
+      const secKey = getEffectiveSection(s);
       return selectedSections.includes(secKey);
     });
 
@@ -383,7 +469,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
     // 2. Group students by section
     const sectionsMap = new Map<string, any[]>();
     targetStudents.forEach(s => {
-      const secKey = s.section ? String(s.section).trim() : "تخلفات";
+      const secKey = getEffectiveSection(s);
       if (!sectionsMap.has(secKey)) {
         sectionsMap.set(secKey, []);
       }
@@ -835,13 +921,12 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         ? `${course?.name || 'course'}_attendance_section_${selectedSections[0]}.pdf`
         : `${course?.name || 'course'}_attendance_sections_${selectedSections.join('_')}.pdf`;
 
-    await downloadPdf(
+    await dispatchExport(
+      format,
       filename,
-      course?.name || "",
       "كشف الحضور التفصيلي",
       "",
       allSectionsHtml,
-      instructorName,
       "landscape",
       true
     );
@@ -858,7 +943,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
 
     const isSectionFiltered = selectedSections.length > 0 && selectedSections.length < availableSections.length;
     const effectiveStudents = isSectionFiltered
-      ? students.filter(s => selectedSections.includes(s.section ? String(s.section).trim() : 'تخلفات'))
+      ? students.filter(s => selectedSections.includes(getEffectiveSection(s)))
       : students;
 
     const evaluated = effectiveStudents.filter(s => projectEvals.some(e => e.student_id === s.id));
@@ -866,26 +951,26 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
     return { evaluated, unevaluated, projectEvals, effectiveStudents, isSectionFiltered };
   };
 
-  const printSingleProjectUnevaluated = async () => {
+  const printSingleProjectUnevaluated = async (format: "modal" | "word" | "excel" = "modal") => {
     const termInfo = await getTermAndWeekInfo();
     const { unevaluated } = getSingleProjectStats();
     const proj = projects.find(p => p.id === selectedProjectId);
     
     let tableRows = '';
     unevaluated.forEach((s, i) => {
-      tableRows += `<tr><td>${i + 1}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${s.section || 'تخلفات'}</td><td>لم يقيم</td></tr>`;
+      tableRows += `<tr><td>${i + 1}</td><td>${s.student_code || '—'}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${getEffectiveSection(s)}</td><td>لم يقيم</td></tr>`;
     });
 
     const tableHtml = `
       <table>
-        <thead><tr><th style="width: 50px;">م</th><th>اسم الطالب</th><th style="width: 100px;">السكشن</th><th style="width: 100px;">الحالة</th></tr></thead>
+        <thead><tr><th style="width: 45px;">م</th><th style="width: 95px;">الكود</th><th>اسم الطالب</th><th style="width: 85px;">السكشن</th><th style="width: 100px;">الحالة</th></tr></thead>
         <tbody>${tableRows}</tbody>
       </table>
     `;
-    await downloadPdf("report.pdf", course?.name || "", "كشف الطلاب غير المقيمين", `المشروع: ${proj?.name || ''} | ${termInfo}`, tableHtml, instructorName);
+    await dispatchExport(format, `${course?.name || 'مقرر'}_غير_المقيمين_${proj?.name || ''}`, "كشف الطلاب غير المقيمين", `المشروع: ${proj?.name || ''} | ${termInfo}`, tableHtml);
   };
 
-  const printSingleProjectEvaluated = async () => {
+  const printSingleProjectEvaluated = async (format: "modal" | "word" | "excel" = "modal") => {
     const termInfo = await getTermAndWeekInfo();
     const { evaluated, projectEvals } = getSingleProjectStats();
     const proj = projects.find(p => p.id === selectedProjectId);
@@ -893,27 +978,31 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
     let tableRows = '';
     evaluated.forEach((s, i) => {
       const ev = projectEvals.find(e => e.student_id === s.id);
-      tableRows += `<tr><td>${i + 1}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${s.section || 'تخلفات'}</td><td><strong>${ev?.score || 0}</strong> / ${proj?.max_score}</td></tr>`;
+      const numScore = ev && ev.score !== null && ev.score !== undefined ? Number(ev.score) || 0 : 0;
+      tableRows += `<tr><td>${i + 1}</td><td>${s.student_code || '—'}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${getEffectiveSection(s)}</td><td><strong>${numScore}</strong></td><td>${proj?.max_score || ''}</td></tr>`;
     });
 
     const tableHtml = `
       <table>
-        <thead><tr><th style="width: 50px;">م</th><th>اسم الطالب</th><th style="width: 100px;">السكشن</th><th style="width: 100px;">الدرجة</th></tr></thead>
+        <thead><tr><th style="width: 45px;">م</th><th style="width: 95px;">الكود</th><th>اسم الطالب</th><th style="width: 85px;">السكشن</th><th style="width: 85px;">الدرجة</th><th style="width: 85px;">العظمى</th></tr></thead>
         <tbody>${tableRows}</tbody>
       </table>
     `;
-    await downloadPdf("report.pdf", course?.name || "", "كشف رصد درجات مشروع", `المشروع: ${proj?.name || ''} | ${termInfo}`, tableHtml, instructorName);
+    await dispatchExport(format, `${course?.name || 'مقرر'}_درجات_${proj?.name || ''}`, "كشف رصد درجات مشروع", `المشروع: ${proj?.name || ''} | ${termInfo}`, tableHtml);
   };
 
   // --- Report 3: All Projects Summary ---
   const getAllProjectsStats = () => {
     const isSectionFiltered = selectedSections.length > 0 && selectedSections.length < availableSections.length;
     const effectiveStudents = isSectionFiltered
-      ? students.filter(s => selectedSections.includes(s.section ? String(s.section).trim() : 'تخلفات'))
+      ? students.filter(s => selectedSections.includes(getEffectiveSection(s)))
       : students;
 
     const studentStats = effectiveStudents.map(s => {
-      const sEvals = evaluations.filter(e => e.student_id === s.id);
+      const sEvals = evaluations.filter(e => e.student_id === s.id && projects.some(p =>
+        (e.project_id && e.project_id === p.id) ||
+        (e.project_name && p.name && e.project_name.trim() === p.name.trim())
+      ));
       return { ...s, evalCount: sEvals.length };
     });
     
@@ -922,42 +1011,41 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
     return { completelyUnevaluated, evaluatedSomehow, effectiveStudents, isSectionFiltered };
   };
 
-  const printAllProjectsUnevaluated = async () => {
+  const printAllProjectsUnevaluated = async (format: "modal" | "word" | "excel" = "modal") => {
     const { completelyUnevaluated } = getAllProjectsStats();
     let tableRows = '';
     completelyUnevaluated.forEach((s, i) => {
-      tableRows += `<tr><td>${i + 1}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${s.section || 'تخلفات'}</td><td>لم يقدم أي مشروع</td></tr>`;
+      tableRows += `<tr><td>${i + 1}</td><td>${s.student_code || '—'}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${getEffectiveSection(s)}</td><td>لم يقدم أي مشروع</td></tr>`;
     });
-    const tableHtml = `<table><thead><tr><th style="width: 50px;">م</th><th>اسم الطالب</th><th style="width: 100px;">السكشن</th><th style="width: 150px;">الحالة</th></tr></thead><tbody>${tableRows}</tbody></table>`;
-    await downloadPdf("report.pdf", course?.name || "", "كشف الطلاب المحرومين", "الطلاب الذين لم يقدموا أو يُقيّموا في أي مشروع نهائياً.", tableHtml, instructorName);
+    const tableHtml = `<table><thead><tr><th style="width: 45px;">م</th><th style="width: 95px;">الكود</th><th>اسم الطالب</th><th style="width: 85px;">السكشن</th><th style="width: 150px;">الحالة</th></tr></thead><tbody>${tableRows}</tbody></table>`;
+    await dispatchExport(format, `${course?.name || 'مقرر'}_كشف_المحرومين`, "كشف الطلاب المحرومين", "الطلاب الذين لم يقدموا أو يُقيّموا في أي مشروع نهائياً.", tableHtml);
   };
 
-  const printAllProjectsEvaluated = async () => {
+  const printAllProjectsEvaluated = async (format: "modal" | "word" | "excel" = "modal") => {
     const termInfo = await getTermAndWeekInfo();
     const { evaluatedSomehow } = getAllProjectsStats();
     let tableRows = '';
     evaluatedSomehow.forEach((s, i) => {
-      tableRows += `<tr><td>${i + 1}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${s.section || 'تخلفات'}</td><td><strong>${s.evalCount}</strong> مشاريع</td></tr>`;
+      tableRows += `<tr><td>${i + 1}</td><td>${s.student_code || '—'}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${getEffectiveSection(s)}</td><td><strong>${s.evalCount}</strong> / ${projects.length}</td></tr>`;
     });
-    const tableHtml = `<table><thead><tr><th style="width: 50px;">م</th><th>اسم الطالب</th><th style="width: 100px;">السكشن</th><th style="width: 150px;">المشاريع المقيمة</th></tr></thead><tbody>${tableRows}</tbody>      </table>
-    `;
-    await downloadPdf("report.pdf", course?.name || "", "كشف إجمالي درجات التقييمات", `إجمالي الدرجات التي حصل عليها الطالب في جميع المشاريع المقيمة. | ${termInfo}`, tableHtml, instructorName);
+    const tableHtml = `<table><thead><tr><th style="width: 45px;">م</th><th style="width: 95px;">الكود</th><th>اسم الطالب</th><th style="width: 85px;">السكشن</th><th style="width: 140px;">المشاريع المقيمة</th></tr></thead><tbody>${tableRows}</tbody></table>`;
+    await dispatchExport(format, `${course?.name || 'مقرر'}_إحصاء_التقييمات`, "كشف إحصاء تقييمات المشاريع", `إجمالي عدد المشاريع المقيمة لكل طالب. | ${termInfo}`, tableHtml);
   };
 
   // --- Report 4: Comprehensive Raw Report ---
-  const printRawReport = async () => {
+  const printRawReport = async (format: "modal" | "word" | "excel" = "modal") => {
     const termInfo = await getTermAndWeekInfo();
     let tableRows = '';
     
-    const sortedProjects = [...projects].sort((a,b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    const sortedProjects = [...projects].sort((a,b) => (Number(a.id) || 0) - (Number(b.id) || 0));
     const isSectionFiltered = selectedSections.length > 0 && selectedSections.length < availableSections.length;
     const targetStudents = isSectionFiltered
-      ? students.filter(s => selectedSections.includes(s.section ? String(s.section).trim() : 'تخلفات'))
+      ? students.filter(s => selectedSections.includes(getEffectiveSection(s)))
       : students;
     
     targetStudents.forEach((s, i) => {
-      const presences = attendance.filter(a => a.student_id === s.id).length;
-      let rowHtml = `<tr><td>${i + 1}</td><td style="text-align: right; white-space: nowrap;">${formatStudentNameWithBadges(s)}</td><td><strong>${presences}</strong></td>`;
+      const presences = countDistinctPresentWeeks(s.id);
+      let rowHtml = `<tr><td>${i + 1}</td><td>${s.student_code || '—'}</td><td style="text-align: right; white-space: nowrap;">${formatStudentNameWithBadges(s)}</td><td>${getEffectiveSection(s)}</td><td><strong>${presences}</strong></td>`;
       
       let totalRawScore = 0;
       sortedProjects.forEach(p => {
@@ -965,12 +1053,12 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
           (e.project_id && e.project_id === p.id) ||
           (e.project_name === p.name || (e.project_name && p.name && e.project_name.trim() === p.name.trim()))
         ));
-        const score = ev && ev.score !== null && ev.score !== undefined ? ev.score : 0;
+        const score = ev && ev.score !== null && ev.score !== undefined ? (Number(ev.score) || 0) : 0;
         totalRawScore += score;
         rowHtml += `<td>${score}</td>`;
       });
       
-      rowHtml += `<td style="background:#f0f0f0;"><strong>${totalRawScore}</strong></td></tr>`;
+      rowHtml += `<td style="background:#f0f0f0;"><strong>${Math.round(totalRawScore * 100) / 100}</strong></td></tr>`;
       tableRows += rowHtml;
     });
 
@@ -982,10 +1070,12 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         <thead>
           <tr>
             <th style="width: 30px;">م</th>
+            <th style="width: 85px;">الكود</th>
             <th style="width: 150px;">اسم الطالب</th>
-            <th style="width: 60px;">مرات الحضور</th>
+            <th style="width: 55px;">السكشن</th>
+            <th style="width: 60px;">أسابيع الحضور</th>
             ${sortedProjects.map(p => `<th>${p.name} <br/><span style="font-size:9px; color:#555;">(من ${p.max_score})</span></th>`).join('')}
-            <th style="width: 60px;">الإجمالي الخام</th>
+            <th style="width: 65px;">الإجمالي الخام</th>
           </tr>
         </thead>
         <tbody>
@@ -994,43 +1084,30 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
       </table>
     `;
 
-    await downloadPdf("report.pdf", course?.name || "", "كشف درجات أعمال السنة (تجميعي)", `يعرض درجات الغياب، المشاريع، والميدتيرم مجمعة. | ${termInfo}`, tableHtml, instructorName);
-  };
-
-
-  // --- Report 4: Midterm ---
-  const printMidtermReport = async () => {
-    const termInfo = await getTermAndWeekInfo();
-    let tableRows = '';
-    const sortedProjects = [...projects].sort((a,b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-    
-    students.forEach((s, i) => {
-      const presences = attendance.filter(a => a.student_id === s.id).length;
-
-      // ... rest of implementation logic for midterm report ...
-    });
+    await dispatchExport(format, `${course?.name || 'مقرر'}_الدرجات_الخام`, "كشف درجات أعمال السنة الخام (تجميعي)", `يعرض أسابيع الحضور الفعلي والدرجات الخام للمشاريع. | ${termInfo}`, tableHtml, "landscape");
   };
 
   // --- Report 5: Grading Engine ---
-  const printGradingReport = async () => {
+  const printGradingReport = async (format: "modal" | "word" | "excel" = "modal") => {
     const termInfo = await getTermAndWeekInfo();
     let tableRows = '';
-    const sortedProjects = [...projects].sort((a,b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    const sortedProjects = [...projects].sort((a,b) => (Number(a.id) || 0) - (Number(b.id) || 0));
     const isSectionFiltered = selectedSections.length > 0 && selectedSections.length < availableSections.length;
     const targetStudents = isSectionFiltered
-      ? students.filter(s => selectedSections.includes(s.section ? String(s.section).trim() : 'تخلفات'))
+      ? students.filter(s => selectedSections.includes(getEffectiveSection(s)))
       : students;
     
     targetStudents.forEach((s, i) => {
-      const presences = attendance.filter(a => a.student_id === s.id).length;
-      let attendanceScoreRaw = presences * attendancePoints;
+      const presences = countDistinctPresentWeeks(s.id);
+      let attendanceScoreRaw = presences * (Number(attendancePoints) || 0);
       
-      let rowHtml = `<tr><td>${i + 1}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td>`;
+      let rowHtml = `<tr><td>${i + 1}</td><td>${s.student_code || '—'}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${getEffectiveSection(s)}</td>`;
       rowHtml += `<td><strong>${presences}</strong></td>`;
       
       let attScoreStr = attendanceScoreRaw;
       if (roundingMethod === 'integer') attScoreStr = Math.round(attendanceScoreRaw);
       else if (roundingMethod === 'decimal') attScoreStr = Math.round(attendanceScoreRaw * 10) / 10;
+      else attScoreStr = Math.round(attendanceScoreRaw * 100) / 100;
       
       rowHtml += `<td>${attScoreStr}</td>`;
 
@@ -1040,14 +1117,15 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
           (e.project_id && e.project_id === p.id) ||
           (e.project_name === p.name || (e.project_name && p.name && e.project_name.trim() === p.name.trim()))
         ));
-        const rawScore = ev && ev.score !== null && ev.score !== undefined ? ev.score : 0;
-        const maxScore = p.max_score || 1;
-        const trueWeight = projectWeights[p.id] !== undefined ? projectWeights[p.id] : maxScore;
+        const rawScore = ev && ev.score !== null && ev.score !== undefined ? (Number(ev.score) || 0) : 0;
+        const maxScore = Number(p.max_score) || 1;
+        const trueWeight = projectWeights[p.id] !== undefined ? Number(projectWeights[p.id]) || 0 : maxScore;
         let weightedScore = (rawScore / maxScore) * trueWeight;
         
         let displayScore = weightedScore;
         if (roundingMethod === 'integer') displayScore = Math.round(displayScore);
         else if (roundingMethod === 'decimal') displayScore = Math.round(displayScore * 10) / 10;
+        else displayScore = Math.round(displayScore * 100) / 100;
         
         totalProjectsScore += weightedScore;
         rowHtml += `<td>${displayScore}</td>`;
@@ -1056,11 +1134,13 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
       let yearWorkScore = totalProjectsScore;
       if (roundingMethod === 'integer') yearWorkScore = Math.round(yearWorkScore);
       else if (roundingMethod === 'decimal') yearWorkScore = Math.round(yearWorkScore * 10) / 10;
+      else yearWorkScore = Math.round(yearWorkScore * 100) / 100;
 
       if (mergeAttendance) {
         let finalScore = attendanceScoreRaw + totalProjectsScore;
         if (roundingMethod === 'integer') finalScore = Math.round(finalScore);
         else if (roundingMethod === 'decimal') finalScore = Math.round(finalScore * 10) / 10;
+        else finalScore = Math.round(finalScore * 100) / 100;
         
         rowHtml += `<td style="background:#f0f0f0;"><strong>${finalScore}</strong></td>`;
       } else {
@@ -1077,22 +1157,24 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         <thead>
           <tr style="background-color: #f0f0f0;">
             <th style="width: 30px;">م</th>
+            <th style="width: 85px;">الكود</th>
             <th style="width: 150px;">اسم الطالب</th>
-            <th style="width: 40px;">مرات الحضور</th>
-            <th style="width: 40px;">درجة الحضور</th>
+            <th style="width: 55px;">السكشن</th>
+            <th style="width: 50px;">أسابيع الحضور</th>
+            <th style="width: 50px;">درجة الحضور</th>
             ${sortedProjects.map(p => `<th>${p.name}<br/><span style="font-size:9px;color:#555;">(من ${projectWeights[p.id] !== undefined ? projectWeights[p.id] : p.max_score})</span></th>`).join('')}
-            ${mergeAttendance ? `<th style="width: 60px;">الإجمالي المجمع</th>` : `<th style="width: 60px;">مجموع المشاريع</th>`}
+            ${mergeAttendance ? `<th style="width: 65px;">الإجمالي المجمع</th>` : `<th style="width: 65px;">مجموع المشاريع</th>`}
           </tr>
         </thead>
         <tbody>${tableRows}</tbody>
       </table>
     `;
 
-    await downloadPdf("report.pdf", course?.name || "", "كشف النتيجة النهائية المجمع (الكنترول)", `تمت معالجة وتحجيم الدرجات وتقريبها حسب إعدادات الكنترول المطلوبة. | ${termInfo}`, tableHtml, instructorName);
+    await dispatchExport(format, `${course?.name || 'مقرر'}_النتيجة_النهائية_الكنترول`, "كشف النتيجة النهائية المجمع (الكنترول)", `تمت معالجة وتحجيم الدرجات وتقريبها حسب إعدادات الكنترول المطلوبة. | ${termInfo}`, tableHtml, "landscape");
   };
 
   const availableSections = Array.from(
-    new Set(students.map(s => s.section ? String(s.section).trim() : 'تخلفات'))
+    new Set(students.map(s => getEffectiveSection(s)))
   ).sort((a, b) => {
     const numA = parseInt(a, 10);
     const numB = parseInt(b, 10);
@@ -1256,7 +1338,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
               {/* Sections Grid Selection */}
               <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(130px, 1fr))", gap: "8px", marginTop: "12px" }}>
                 {availableSections.map(sec => {
-                  const secCount = students.filter(s => (s.section ? String(s.section).trim() : 'تخلفات') === sec).length;
+                  const secCount = students.filter(s => getEffectiveSection(s) === sec).length;
                   const isChecked = selectedSections.includes(sec);
                   return (
                     <div
@@ -1306,7 +1388,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
                   السكاشن المحددة: <span style={{ color: selectedSections.length > 0 ? "var(--success-ink)" : "var(--error-ink)", fontWeight: 600 }}>{selectedSections.length} من أصل {availableSections.length}</span>
                 </span>
                 <span style={{ color: "var(--text-secondary)" }}>
-                  إجمالي طلاب السكاشن المحددة: <span style={{ color: "var(--accent-ink)", fontWeight: 600 }}>{students.filter(s => selectedSections.includes(s.section ? String(s.section).trim() : 'تخلفات')).length} طالب</span>
+                  إجمالي طلاب السكاشن المحددة: <span style={{ color: "var(--accent-ink)", fontWeight: 600 }}>{students.filter(s => selectedSections.includes(getEffectiveSection(s))).length} طالب</span>
                 </span>
               </div>
             </div>
@@ -1389,7 +1471,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "10px" }}>
                 <span style={{ color: "var(--text-secondary)" }}>إجمالي طلاب الكشف الحالي:</span>
                 <span style={{ color: selectedSections.length > 0 ? "var(--success-ink)" : "var(--error-ink)", fontWeight: 600 }}>
-                  {students.filter(s => selectedSections.includes(s.section ? String(s.section).trim() : 'تخلفات')).length} طالب
+                  {students.filter(s => selectedSections.includes(getEffectiveSection(s))).length} طالب
                 </span>
               </div>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "10px" }}>
@@ -1411,18 +1493,67 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
               </div>
             )}
 
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginBottom: "8px" }}>
+              <button
+                type="button"
+                onClick={() => printDetailedAttendance("word")}
+                disabled={selectedSections.length === 0}
+                style={{
+                  background: selectedSections.length > 0 ? "#1d4ed8" : "var(--surface)",
+                  color: selectedSections.length > 0 ? "#ffffff" : "var(--text-muted)",
+                  border: selectedSections.length > 0 ? "1px solid #3b82f6" : "1px solid var(--border-light)",
+                  padding: "12px",
+                  borderRadius: "10px",
+                  fontSize: "14px",
+                  fontWeight: 600,
+                  display: "flex",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  gap: "7px",
+                  cursor: selectedSections.length > 0 ? "pointer" : "not-allowed",
+                  margin: 0
+                }}
+              >
+                <FileText size={16} strokeWidth={1.6} />
+                <span>تحميل Word</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => printDetailedAttendance("excel")}
+                disabled={selectedSections.length === 0}
+                style={{
+                  background: selectedSections.length > 0 ? "#059669" : "var(--surface)",
+                  color: selectedSections.length > 0 ? "#ffffff" : "var(--text-muted)",
+                  border: selectedSections.length > 0 ? "1px solid #10b981" : "1px solid var(--border-light)",
+                  padding: "12px",
+                  borderRadius: "10px",
+                  fontSize: "14px",
+                  fontWeight: 600,
+                  display: "flex",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  gap: "7px",
+                  cursor: selectedSections.length > 0 ? "pointer" : "not-allowed",
+                  margin: 0
+                }}
+              >
+                <FileSpreadsheet size={16} strokeWidth={1.6} />
+                <span>تحميل Excel</span>
+              </button>
+            </div>
+
             <button
               type="button"
-              onClick={printDetailedAttendance}
+              onClick={() => printDetailedAttendance("modal")}
               disabled={selectedSections.length === 0}
               style={{
                 width: "100%",
-                background: selectedSections.length > 0 ? "var(--success)" : "var(--surface)",
-                color: selectedSections.length > 0 ? "#ffffff" : "var(--text-muted)",
-                border: selectedSections.length > 0 ? "1px solid var(--success)" : "1px solid var(--border-light)",
-                padding: "14px",
+                background: selectedSections.length > 0 ? "var(--surface)" : "var(--bg-deep)",
+                color: selectedSections.length > 0 ? "var(--text)" : "var(--text-muted)",
+                border: "1px solid var(--border-light)",
+                padding: "12px",
                 borderRadius: "10px",
-                fontSize: "15px",
+                fontSize: "14px",
                 fontWeight: 500,
                 display: "flex",
                 justifyContent: "center",
@@ -1432,8 +1563,8 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
                 margin: 0
               }}
             >
-              <Printer size={18} strokeWidth={1.5} />
-              <span>طباعة وتحميل كشف الحضور التفصيلي (بالعرض)</span>
+              <Printer size={17} strokeWidth={1.5} />
+              <span>طباعة مباشرة أو تحميل PDF (بالعرض)</span>
             </button>
           </div>
         )}
@@ -1476,13 +1607,40 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
                     <span style={{ color: "var(--error-ink)", fontWeight: 600 }}>{unevaluated.length} طالب</span>
                   </div>
 
-                  <div style={{ display: "flex", gap: "8px" }}>
-                    <button type="button" onClick={printSingleProjectEvaluated} style={{ flex: 1, background: "var(--success)", color: "#ffffff", border: "1px solid var(--success)", padding: "11px", borderRadius: "8px", fontWeight: 500, fontSize: "13px", cursor: "pointer", margin: 0 }}>
-                      طباعة المقيمين
-                    </button>
-                    <button type="button" onClick={printSingleProjectUnevaluated} style={{ flex: 1, background: "var(--error)", color: "#ffffff", border: "1px solid var(--error)", padding: "11px", borderRadius: "8px", fontWeight: 500, fontSize: "13px", cursor: "pointer", margin: 0 }}>
-                      طباعة من لم يُقيَّم
-                    </button>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px" }}>
+                    <div style={{ background: "var(--bg-deep)", border: "1px solid var(--border)", borderRadius: "10px", padding: "12px" }}>
+                      <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--success-ink)", marginBottom: "8px" }}>كشف الطلاب المقيمين ({evaluated.length})</div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px", marginBottom: "6px" }}>
+                        <button type="button" onClick={() => printSingleProjectEvaluated("word")} style={{ background: "#1d4ed8", color: "#fff", border: "1px solid #3b82f6", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                          <FileText size={14} strokeWidth={1.6} />
+                          <span>Word</span>
+                        </button>
+                        <button type="button" onClick={() => printSingleProjectEvaluated("excel")} style={{ background: "#059669", color: "#fff", border: "1px solid #10b981", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                          <FileSpreadsheet size={14} strokeWidth={1.6} />
+                          <span>Excel</span>
+                        </button>
+                      </div>
+                      <button type="button" onClick={() => printSingleProjectEvaluated("modal")} style={{ width: "100%", background: "var(--surface)", color: "var(--text)", border: "1px solid var(--border-light)", padding: "8px", borderRadius: "7px", fontWeight: 500, fontSize: "12px", cursor: "pointer", margin: 0 }}>
+                        طباعة / PDF
+                      </button>
+                    </div>
+
+                    <div style={{ background: "var(--bg-deep)", border: "1px solid var(--border)", borderRadius: "10px", padding: "12px" }}>
+                      <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--error-ink)", marginBottom: "8px" }}>كشف من لم يُقيَّم ({unevaluated.length})</div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px", marginBottom: "6px" }}>
+                        <button type="button" onClick={() => printSingleProjectUnevaluated("word")} style={{ background: "#1d4ed8", color: "#fff", border: "1px solid #3b82f6", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                          <FileText size={14} strokeWidth={1.6} />
+                          <span>Word</span>
+                        </button>
+                        <button type="button" onClick={() => printSingleProjectUnevaluated("excel")} style={{ background: "#059669", color: "#fff", border: "1px solid #10b981", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                          <FileSpreadsheet size={14} strokeWidth={1.6} />
+                          <span>Excel</span>
+                        </button>
+                      </div>
+                      <button type="button" onClick={() => printSingleProjectUnevaluated("modal")} style={{ width: "100%", background: "var(--surface)", color: "var(--text)", border: "1px solid var(--border-light)", padding: "8px", borderRadius: "7px", fontWeight: 500, fontSize: "12px", cursor: "pointer", margin: 0 }}>
+                        طباعة / PDF
+                      </button>
+                    </div>
                   </div>
                 </div>
               );
@@ -1516,13 +1674,40 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
                   <span style={{ color: "var(--error-ink)", fontWeight: 600 }}>{completelyUnevaluated.length} طالب</span>
                 </div>
 
-                <div style={{ display: "flex", gap: "8px" }}>
-                  <button type="button" onClick={printAllProjectsEvaluated} style={{ flex: 1, background: "var(--primary)", color: "#ffffff", border: "1px solid var(--primary)", padding: "11px", borderRadius: "8px", fontWeight: 500, fontSize: "13px", cursor: "pointer", margin: 0 }}>
-                    طباعة إحصاء التقييمات
-                  </button>
-                  <button type="button" onClick={printAllProjectsUnevaluated} style={{ flex: 1, background: "var(--error)", color: "#ffffff", border: "1px solid var(--error)", padding: "11px", borderRadius: "8px", fontWeight: 500, fontSize: "13px", cursor: "pointer", margin: 0 }}>
-                    طباعة المحرومين
-                  </button>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "12px" }}>
+                  <div style={{ background: "var(--bg-deep)", border: "1px solid var(--border)", borderRadius: "10px", padding: "12px" }}>
+                    <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--accent-ink)", marginBottom: "8px" }}>كشف إحصاء التقييمات ({evaluatedSomehow.length})</div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px", marginBottom: "6px" }}>
+                      <button type="button" onClick={() => printAllProjectsEvaluated("word")} style={{ background: "#1d4ed8", color: "#fff", border: "1px solid #3b82f6", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                        <FileText size={14} strokeWidth={1.6} />
+                        <span>Word</span>
+                      </button>
+                      <button type="button" onClick={() => printAllProjectsEvaluated("excel")} style={{ background: "#059669", color: "#fff", border: "1px solid #10b981", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                        <FileSpreadsheet size={14} strokeWidth={1.6} />
+                        <span>Excel</span>
+                      </button>
+                    </div>
+                    <button type="button" onClick={() => printAllProjectsEvaluated("modal")} style={{ width: "100%", background: "var(--surface)", color: "var(--text)", border: "1px solid var(--border-light)", padding: "8px", borderRadius: "7px", fontWeight: 500, fontSize: "12px", cursor: "pointer", margin: 0 }}>
+                      طباعة / PDF
+                    </button>
+                  </div>
+
+                  <div style={{ background: "var(--bg-deep)", border: "1px solid var(--border)", borderRadius: "10px", padding: "12px" }}>
+                    <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--error-ink)", marginBottom: "8px" }}>كشف الطلاب المحرومين ({completelyUnevaluated.length})</div>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px", marginBottom: "6px" }}>
+                      <button type="button" onClick={() => printAllProjectsUnevaluated("word")} style={{ background: "#1d4ed8", color: "#fff", border: "1px solid #3b82f6", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                        <FileText size={14} strokeWidth={1.6} />
+                        <span>Word</span>
+                      </button>
+                      <button type="button" onClick={() => printAllProjectsUnevaluated("excel")} style={{ background: "#059669", color: "#fff", border: "1px solid #10b981", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                        <FileSpreadsheet size={14} strokeWidth={1.6} />
+                        <span>Excel</span>
+                      </button>
+                    </div>
+                    <button type="button" onClick={() => printAllProjectsUnevaluated("modal")} style={{ width: "100%", background: "var(--surface)", color: "var(--text)", border: "1px solid var(--border-light)", padding: "8px", borderRadius: "7px", fontWeight: 500, fontSize: "12px", cursor: "pointer", margin: 0 }}>
+                      طباعة / PDF
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1537,17 +1722,28 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
               <span>التقرير الشامل الخام</span>
             </h3>
             <p style={{ color: "var(--text-secondary)", fontSize: "13px", lineHeight: 1.6, margin: "0 0 16px 0" }}>
-              هذا التقرير يقوم بتجميع البيانات الأولية كما هي بدون أي معالجة. يعرض إجمالي عدد مرات الحضور لكل طالب، ودرجاته في كل مشروع، والمجموع الخام للدرجات.
+              هذا التقرير يقوم بتجميع البيانات الأولية كما هي بدون أي معالجة. يعرض إجمالي عدد أسابيع الحضور الفعلي لكل طالب، ودرجاته في كل مشروع نشط، والمجموع الخام للدرجات.
             </p>
 
             <div className="tabular-nums" style={{ background: "var(--surface)", padding: "20px", borderRadius: "12px", border: "1px solid var(--border)", marginBottom: "16px", textAlign: "center" }}>
               <div style={{ fontSize: "24px", fontWeight: 600, color: "var(--text)", marginBottom: "6px" }}>{students.length} طالب</div>
-              <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>جاهز للطباعة والاستخراج في كشف مجمع</div>
+              <div style={{ color: "var(--text-muted)", fontSize: "13px" }}>جاهز للتصدير بصيغة Word أو Excel أو PDF</div>
             </div>
 
-            <button type="button" onClick={printRawReport} style={{ width: "100%", background: "var(--warning)", color: "#ffffff", border: "1px solid var(--warning)", padding: "13px", borderRadius: "10px", fontSize: "15px", fontWeight: 500, display: "flex", justifyContent: "center", alignItems: "center", gap: "8px", cursor: "pointer", margin: 0 }}>
-              <Printer size={18} strokeWidth={1.5} />
-              <span>طباعة التقرير الخام PDF</span>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginBottom: "8px" }}>
+              <button type="button" onClick={() => printRawReport("word")} style={{ background: "#1d4ed8", color: "#fff", border: "1px solid #3b82f6", padding: "12px", borderRadius: "10px", fontSize: "14px", fontWeight: 600, display: "flex", justifyContent: "center", alignItems: "center", gap: "7px", cursor: "pointer", margin: 0 }}>
+                <FileText size={16} strokeWidth={1.6} />
+                <span>تحميل Word</span>
+              </button>
+              <button type="button" onClick={() => printRawReport("excel")} style={{ background: "#059669", color: "#fff", border: "1px solid #10b981", padding: "12px", borderRadius: "10px", fontSize: "14px", fontWeight: 600, display: "flex", justifyContent: "center", alignItems: "center", gap: "7px", cursor: "pointer", margin: 0 }}>
+                <FileSpreadsheet size={16} strokeWidth={1.6} />
+                <span>تحميل Excel</span>
+              </button>
+            </div>
+
+            <button type="button" onClick={() => printRawReport("modal")} style={{ width: "100%", background: "var(--surface)", color: "var(--text)", border: "1px solid var(--border-light)", padding: "12px", borderRadius: "10px", fontSize: "14px", fontWeight: 500, display: "flex", justifyContent: "center", alignItems: "center", gap: "8px", cursor: "pointer", margin: 0 }}>
+              <Printer size={17} strokeWidth={1.5} />
+              <span>طباعة التقرير الخام أو تحميل PDF</span>
             </button>
           </div>
         )}
@@ -1555,10 +1751,33 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         {/* --- Tab 5: Grading Engine --- */}
         {activeTab === "grading" && (
           <div>
-            <h3 style={{ color: "var(--error-ink)", margin: "0 0 8px 0", fontSize: "16px", fontWeight: 600, display: "flex", alignItems: "center", gap: "8px" }}>
-              <Settings size={18} strokeWidth={1.5} />
-              <span>التجميع والكنترول (محرك الدرجات)</span>
-            </h3>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px", marginBottom: "10px" }}>
+              <h3 style={{ color: "var(--error-ink)", margin: 0, fontSize: "16px", fontWeight: 600, display: "flex", alignItems: "center", gap: "8px" }}>
+                <Settings size={18} strokeWidth={1.5} />
+                <span>التجميع والكنترول (محرك الدرجات)</span>
+              </h3>
+              <button
+                type="button"
+                onClick={() => router.push(`/course/${resolvedParams.id}/control`)}
+                style={{
+                  background: "rgba(239, 68, 68, 0.12)",
+                  color: "var(--error-ink)",
+                  border: "1px solid rgba(239, 68, 68, 0.3)",
+                  padding: "7px 12px",
+                  borderRadius: "8px",
+                  fontSize: "12.5px",
+                  fontWeight: 600,
+                  cursor: "pointer",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: "6px",
+                  margin: 0
+                }}
+              >
+                <Shield size={14} strokeWidth={1.5} />
+                <span>فتح بوابة الكنترول المتكاملة</span>
+              </button>
+            </div>
             <p style={{ color: "var(--text-secondary)", fontSize: "13px", lineHeight: 1.6, margin: "0 0 16px 0" }}>
               هذا المحرك يتيح لك وضع "الدرجة الحقيقية" لكل مشروع. سيقوم النظام تلقائياً بمعادلة الدرجات الكبيرة (مثلاً 30) وتحجيمها لتناسب الدرجة الحقيقية (مثلاً 15).
             </p>
@@ -1568,7 +1787,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
 
               <div style={{ display: "flex", flexWrap: "wrap", gap: "16px" }}>
                 <div style={{ flex: 1, minWidth: "200px" }}>
-                  <label style={{ display: "block", color: "var(--text-secondary)", fontSize: "13px", marginBottom: "6px" }}>قيمة كل مرة حضور (درجات):</label>
+                  <label style={{ display: "block", color: "var(--text-secondary)", fontSize: "13px", marginBottom: "6px" }}>قيمة كل أسبوع حضور فعلي (درجات):</label>
                   <input
                     type="number"
                     step="0.25"
@@ -1641,9 +1860,20 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
               </div>
             </div>
 
-            <button type="button" onClick={printGradingReport} style={{ width: "100%", background: "var(--primary)", color: "#ffffff", border: "1px solid var(--primary)", padding: "14px", borderRadius: "10px", fontSize: "15px", fontWeight: 500, display: "flex", justifyContent: "center", alignItems: "center", gap: "8px", cursor: "pointer", margin: 0 }}>
-              <Printer size={18} strokeWidth={1.5} />
-              <span>معالجة واستخراج تقرير الكنترول</span>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginBottom: "8px" }}>
+              <button type="button" onClick={() => printGradingReport("word")} style={{ background: "#1d4ed8", color: "#ffffff", border: "1px solid #3b82f6", padding: "13px", borderRadius: "10px", fontSize: "14px", fontWeight: 600, display: "flex", justifyContent: "center", alignItems: "center", gap: "7px", cursor: "pointer", margin: 0 }}>
+                <FileText size={16} strokeWidth={1.6} />
+                <span>تحميل الكشف Word</span>
+              </button>
+              <button type="button" onClick={() => printGradingReport("excel")} style={{ background: "#059669", color: "#ffffff", border: "1px solid #10b981", padding: "13px", borderRadius: "10px", fontSize: "14px", fontWeight: 600, display: "flex", justifyContent: "center", alignItems: "center", gap: "7px", cursor: "pointer", margin: 0 }}>
+                <FileSpreadsheet size={16} strokeWidth={1.6} />
+                <span>تحميل الكشف Excel</span>
+              </button>
+            </div>
+
+            <button type="button" onClick={() => printGradingReport("modal")} style={{ width: "100%", background: "var(--primary)", color: "#ffffff", border: "1px solid var(--primary)", padding: "13px", borderRadius: "10px", fontSize: "14px", fontWeight: 500, display: "flex", justifyContent: "center", alignItems: "center", gap: "8px", cursor: "pointer", margin: 0 }}>
+              <Printer size={17} strokeWidth={1.5} />
+              <span>طباعة تقرير الكنترول أو تحميل PDF</span>
             </button>
           </div>
         )}

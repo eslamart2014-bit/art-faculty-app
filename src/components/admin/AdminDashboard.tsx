@@ -5,6 +5,7 @@ import { supabase } from "@/lib/core/supabase";
 import Papa from "papaparse";
 import { generatePrintableHtml } from "@/lib/courses/pdfHelper";
 import { downloadPdf } from "@/lib/courses/downloadPdf";
+import { downloadStructuredExcel, downloadWordFromHtml } from "@/lib/courses/exportReportFiles";
 import { normalizeAcademicYear } from "@/lib/students/codeHelper";
 import {
   Check,
@@ -470,6 +471,78 @@ export default function AdminDashboard({ activeModal, onClose }: AdminDashboardP
     setLoading(false);
   };
 
+  const handleExportWord = async () => {
+    if (!exportYear) {
+      alert("الرجاء اختيار الفرقة أولاً");
+      return;
+    }
+    setLoading(true);
+    try {
+      const students = await fetchStudentsForExport(exportYear);
+      if (!students || students.length === 0) {
+        alert("لا يوجد طلاب.");
+        setLoading(false);
+        return;
+      }
+
+      const grouped: Record<string, any[]> = {};
+      students.forEach((s) => {
+        const sec = s.section || "بدون سكشن";
+        if (!grouped[sec]) grouped[sec] = [];
+        grouped[sec].push(s);
+      });
+      const sortedSections = Object.keys(grouped).sort((a, b) =>
+        a.localeCompare(b, undefined, { numeric: true })
+      );
+
+      let tableHtml = "";
+      sortedSections.forEach((section, index) => {
+        const sectionStudents = grouped[section].sort((a: any, b: any) =>
+          a.full_name.localeCompare(b.full_name, "ar")
+        );
+        tableHtml += `
+          <div style="${index > 0 ? "page-break-before: always;" : ""}">
+            <h3 style="text-align: right; margin-top: 16px;">السكشن: ${section} (العدد: ${sectionStudents.length})</h3>
+            <table>
+              <thead>
+                <tr>
+                  <th style="width: 50px;">م</th>
+                  <th>اسم الطالب</th>
+                  <th style="width: 130px;">الكود</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${sectionStudents
+                  .map(
+                    (s: any, idx: number) => `
+                  <tr>
+                    <td>${idx + 1}</td>
+                    <td style="text-align: right;">${s.full_name}</td>
+                    <td style="font-weight: bold;">${s.student_code}</td>
+                  </tr>
+                `
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        `;
+      });
+
+      downloadWordFromHtml(
+        `أكواد_الفرقة_${exportYear.replace(/\s+/g, "_")}`,
+        "",
+        "كشف أكواد الطلاب",
+        `الفرقة: ${exportYear}`,
+        tableHtml,
+        "الإدارة"
+      );
+    } catch (err: any) {
+      alert("خطأ أثناء استخراج Word: " + err.message);
+    }
+    setLoading(false);
+  };
+
   const handleExportExcel = async () => {
     if (!exportYear) {
       alert("الرجاء اختيار الفرقة أولاً");
@@ -484,17 +557,34 @@ export default function AdminDashboard({ activeModal, onClose }: AdminDashboardP
         return;
       }
 
-      let csvContent = "\uFEFFالاسم,الكود,السكشن\n"; // \uFEFF for Arabic Excel support
-      students.forEach(s => {
-        csvContent += `${s.full_name},="${s.student_code}",${s.section}\n`;
+      const sorted = [...students].sort((a, b) => {
+        const secCmp = String(a.section || "").localeCompare(String(b.section || ""), undefined, {
+          numeric: true,
+        });
+        if (secCmp !== 0) return secCmp;
+        return String(a.full_name || "").localeCompare(String(b.full_name || ""), "ar");
       });
 
-      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `أكواد_الفرقة_${exportYear.replace(/\s+/g, '_')}.csv`;
-      link.click();
+      await downloadStructuredExcel({
+        filename: `أكواد_الفرقة_${exportYear.replace(/\s+/g, "_")}`,
+        courseName: `دفعة ${exportYear}`,
+        title: "كشف أكواد وبيانات الطلاب",
+        subtitle: `الفرقة: ${exportYear} | إجمالي الطلاب: ${sorted.length}`,
+        instructorName: "إدارة القسم",
+        orientation: "portrait",
+        columns: [
+          { header: "م", key: "idx", width: 7, align: "center" },
+          { header: "اسم الطالب", key: "full_name", width: 34, align: "right" },
+          { header: "كود الطالب", key: "student_code", width: 16, align: "center", isCode: true },
+          { header: "السكشن", key: "section", width: 12, align: "center" },
+        ],
+        rows: sorted.map((s, idx) => ({
+          idx: idx + 1,
+          full_name: s.full_name,
+          student_code: s.student_code,
+          section: s.section || "—",
+        })),
+      });
     } catch (err: any) {
       alert("خطأ أثناء استخراج Excel: " + err.message);
     }
@@ -705,14 +795,18 @@ export default function AdminDashboard({ activeModal, onClose }: AdminDashboardP
                     ))}
                   </select>
 
-                  <div style={{ display: "flex", gap: "10px" }}>
-                    <button onClick={handleExportPDF} disabled={loading} style={{ flex: 1, background: "var(--error)", color: "#fff", border: "none", padding: "12px", borderRadius: "8px", fontWeight: 600, fontSize: "13px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
+                  <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+                    <button onClick={handleExportWord} disabled={loading} style={{ flex: 1, minWidth: "110px", background: "#1d4ed8", color: "#fff", border: "1px solid #3b82f6", padding: "12px", borderRadius: "8px", fontWeight: 600, fontSize: "13px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
+                      <FileText size={15} strokeWidth={1.6} />
+                      <span>تحميل Word</span>
+                    </button>
+                    <button onClick={handleExportExcel} disabled={loading} style={{ flex: 1, minWidth: "110px", background: "#059669", color: "#fff", border: "1px solid #10b981", padding: "12px", borderRadius: "8px", fontWeight: 600, fontSize: "13px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
+                      <FileSpreadsheet size={15} strokeWidth={1.6} />
+                      <span>تحميل Excel</span>
+                    </button>
+                    <button onClick={handleExportPDF} disabled={loading} style={{ flex: 1, minWidth: "110px", background: "var(--error)", color: "#fff", border: "none", padding: "12px", borderRadius: "8px", fontWeight: 600, fontSize: "13px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
                       <FileText size={15} strokeWidth={1.5} />
                       <span>تحميل PDF</span>
-                    </button>
-                    <button onClick={handleExportExcel} disabled={loading} style={{ flex: 1, background: "var(--success)", color: "#fff", border: "none", padding: "12px", borderRadius: "8px", fontWeight: 600, fontSize: "13px", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: "6px" }}>
-                      <FileSpreadsheet size={15} strokeWidth={1.5} />
-                      <span>تحميل Excel</span>
                     </button>
                   </div>
                 </div>
