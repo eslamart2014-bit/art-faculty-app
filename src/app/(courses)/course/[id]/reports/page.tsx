@@ -16,29 +16,50 @@ async function fetchAllSupabaseRows(fetchPage: (from: number, to: number) => any
   return all;
 }
 
-import { useEffect, useState, use } from "react";
+import { useEffect, useMemo, useState, use } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   BarChart3,
   Calendar,
   Check,
+  CheckCircle2,
+  ClipboardCheck,
   ClipboardList,
+  Eye,
   FileSpreadsheet,
   FileText,
+  Filter,
   FolderKanban,
   Layers,
   Leaf,
   Printer,
+  Save,
+  Search,
+  Send,
   Settings,
   Shield,
+  Users,
   X
 } from "lucide-react";
 import { supabase } from "@/lib/core/supabase";
 import { generatePrintableHtml } from "@/lib/courses/pdfHelper";
 import { downloadPdf } from "@/lib/courses/downloadPdf";
-import { downloadExcelFromHtml, downloadWordFromHtml } from "@/lib/courses/exportReportFiles";
+import {
+  downloadExcelFromHtml,
+  downloadStructuredExcel,
+  downloadWordFromHtml,
+  ExcelCellStyleHint,
+  ExcelColumnSpec,
+} from "@/lib/courses/exportReportFiles";
+import {
+  ControlDispatchPackage,
+  DispatchedGradeField,
+  DispatchedStudentRecord,
+  RoundingMode,
+} from "@/lib/courses/controlSheetEngine";
 import { getTermAndWeekInfo } from "@/lib/core/termHelper";
 import { getCurrentWeekRange } from "@/lib/core/dateHelpers";
 import { getStudentTag } from "@/lib/students/studentTagsHelper";
@@ -103,11 +124,20 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
   // Tab 2 State
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
 
-  // Tab 5 State (Grading Engine)
+  // Tab 5 State (Grading Engine & Control Dispatch)
   const [attendancePoints, setAttendancePoints] = useState<number>(1);
+  const [maxAttendanceScore, setMaxAttendanceScore] = useState<number>(0);
   const [mergeAttendance, setMergeAttendance] = useState<boolean>(true);
+  const [countExcusedAsPresent, setCountExcusedAsPresent] = useState<boolean>(false);
   const [projectWeights, setProjectWeights] = useState<{ [key: string]: number }>({});
-  const [roundingMethod, setRoundingMethod] = useState<"integer" | "decimal" | "none">("integer");
+  const [roundingMethod, setRoundingMethod] = useState<RoundingMode>("integer");
+  const [showLiveLedger, setShowLiveLedger] = useState<boolean>(false);
+  const [ledgerSearch, setLedgerSearch] = useState<string>("");
+  const [ledgerFilter, setLedgerFilter] = useState<"all" | "complete" | "incomplete" | "deprived">("all");
+  const [savingWeights, setSavingWeights] = useState<boolean>(false);
+  const [sendingToControl, setSendingToControl] = useState<boolean>(false);
+  const [lastDispatchedPkg, setLastDispatchedPkg] = useState<ControlDispatchPackage | null>(null);
+  const [dispatchSuccessMsg, setDispatchSuccessMsg] = useState<string>("");
 
   useEffect(() => {
     fetchData();
@@ -340,11 +370,45 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         setWeeks(weeksList);
       }
 
-      // Initialize weights for Grading Engine
+      // Initialize weights & saved control settings + last dispatched package
+      const savedCtrl = courseData?.custom_week_names?.__control_settings__ || (() => {
+        if (typeof window !== "undefined") {
+          try {
+            const raw = localStorage.getItem(`control_settings_${resolvedParams.id}`);
+            if (raw) return JSON.parse(raw);
+          } catch {}
+        }
+        return null;
+      })();
+
       if (projData) {
-        const initialWeights: any = {};
-        projData.forEach((p: any) => { initialWeights[p.id] = p.max_score; });
+        const initialWeights: Record<string, number> = {};
+        projData.forEach((p: any) => {
+          const sw = savedCtrl?.projectWeights?.[p.id];
+          initialWeights[p.id] = sw !== undefined && sw !== null ? Number(sw) : Number(p.max_score) || 0;
+        });
         setProjectWeights(initialWeights);
+      }
+
+      if (savedCtrl) {
+        if (savedCtrl.attendancePoints !== undefined) setAttendancePoints(Number(savedCtrl.attendancePoints) || 0);
+        if (savedCtrl.maxAttendanceScore !== undefined) setMaxAttendanceScore(Number(savedCtrl.maxAttendanceScore) || 0);
+        if (savedCtrl.mergeAttendance !== undefined) setMergeAttendance(Boolean(savedCtrl.mergeAttendance));
+        if (savedCtrl.countExcusedAsPresent !== undefined) setCountExcusedAsPresent(Boolean(savedCtrl.countExcusedAsPresent));
+        if (savedCtrl.roundingMethod) setRoundingMethod(savedCtrl.roundingMethod);
+      }
+
+      const existingDispatch = courseData?.custom_week_names?.__control_dispatch__ || (() => {
+        if (typeof window !== "undefined") {
+          try {
+            const raw = localStorage.getItem(`control_dispatch_${resolvedParams.id}`);
+            if (raw) return JSON.parse(raw);
+          } catch {}
+        }
+        return null;
+      })();
+      if (existingDispatch && Array.isArray(existingDispatch.students)) {
+        setLastDispatchedPkg(existingDispatch);
       }
     } catch (err) {
       console.error("Error fetching reports data:", err);
@@ -1087,108 +1151,674 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
     await dispatchExport(format, `${course?.name || 'مقرر'}_الدرجات_الخام`, "كشف درجات أعمال السنة الخام (تجميعي)", `يعرض أسابيع الحضور الفعلي والدرجات الخام للمشاريع. | ${termInfo}`, tableHtml, "landscape");
   };
 
-  // --- Report 5: Grading Engine ---
-  const printGradingReport = async (format: "modal" | "word" | "excel" = "modal") => {
-    const termInfo = await getTermAndWeekInfo();
-    let tableRows = '';
-    const sortedProjects = [...projects].sort((a,b) => (Number(a.id) || 0) - (Number(b.id) || 0));
-    const isSectionFiltered = selectedSections.length > 0 && selectedSections.length < availableSections.length;
-    const targetStudents = isSectionFiltered
-      ? students.filter(s => selectedSections.includes(getEffectiveSection(s)))
-      : students;
-    
-    targetStudents.forEach((s, i) => {
-      const presences = countDistinctPresentWeeks(s.id);
-      let attendanceScoreRaw = presences * (Number(attendancePoints) || 0);
-      
-      let rowHtml = `<tr><td>${i + 1}</td><td>${s.student_code || '—'}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${getEffectiveSection(s)}</td>`;
-      rowHtml += `<td><strong>${presences}</strong></td>`;
-      
-      let attScoreStr = attendanceScoreRaw;
-      if (roundingMethod === 'integer') attScoreStr = Math.round(attendanceScoreRaw);
-      else if (roundingMethod === 'decimal') attScoreStr = Math.round(attendanceScoreRaw * 10) / 10;
-      else attScoreStr = Math.round(attendanceScoreRaw * 100) / 100;
-      
-      rowHtml += `<td>${attScoreStr}</td>`;
-
-      let totalProjectsScore = 0;
-      sortedProjects.forEach(p => {
-        const ev = evaluations.find(e => e.student_id === s.id && (
-          (e.project_id && e.project_id === p.id) ||
-          (e.project_name === p.name || (e.project_name && p.name && e.project_name.trim() === p.name.trim()))
-        ));
-        const rawScore = ev && ev.score !== null && ev.score !== undefined ? (Number(ev.score) || 0) : 0;
-        const maxScore = Number(p.max_score) || 1;
-        const trueWeight = projectWeights[p.id] !== undefined ? Number(projectWeights[p.id]) || 0 : maxScore;
-        let weightedScore = (rawScore / maxScore) * trueWeight;
-        
-        let displayScore = weightedScore;
-        if (roundingMethod === 'integer') displayScore = Math.round(displayScore);
-        else if (roundingMethod === 'decimal') displayScore = Math.round(displayScore * 10) / 10;
-        else displayScore = Math.round(displayScore * 100) / 100;
-        
-        totalProjectsScore += weightedScore;
-        rowHtml += `<td>${displayScore}</td>`;
-      });
-      
-      let yearWorkScore = totalProjectsScore;
-      if (roundingMethod === 'integer') yearWorkScore = Math.round(yearWorkScore);
-      else if (roundingMethod === 'decimal') yearWorkScore = Math.round(yearWorkScore * 10) / 10;
-      else yearWorkScore = Math.round(yearWorkScore * 100) / 100;
-
-      if (mergeAttendance) {
-        let finalScore = attendanceScoreRaw + totalProjectsScore;
-        if (roundingMethod === 'integer') finalScore = Math.round(finalScore);
-        else if (roundingMethod === 'decimal') finalScore = Math.round(finalScore * 10) / 10;
-        else finalScore = Math.round(finalScore * 100) / 100;
-        
-        rowHtml += `<td style="background:#f0f0f0;"><strong>${finalScore}</strong></td>`;
-      } else {
-        rowHtml += `<td style="background:#f0f0f0;"><strong>${yearWorkScore}</strong></td>`;
-      }
-      
-      rowHtml += `</tr>`;
-      tableRows += rowHtml;
-    });
-
-    const tableHtml = `
-      <style>.grad-table th, .grad-table td { padding: 4px; font-size: 11px; text-align: center; border: 1px solid #000; }</style>
-      <table class="grad-table" style="width: 100%; border-collapse: collapse;">
-        <thead>
-          <tr style="background-color: #f0f0f0;">
-            <th style="width: 30px;">م</th>
-            <th style="width: 85px;">الكود</th>
-            <th style="width: 150px;">اسم الطالب</th>
-            <th style="width: 55px;">السكشن</th>
-            <th style="width: 50px;">أسابيع الحضور</th>
-            <th style="width: 50px;">درجة الحضور</th>
-            ${sortedProjects.map(p => `<th>${p.name}<br/><span style="font-size:9px;color:#555;">(من ${projectWeights[p.id] !== undefined ? projectWeights[p.id] : p.max_score})</span></th>`).join('')}
-            ${mergeAttendance ? `<th style="width: 65px;">الإجمالي المجمع</th>` : `<th style="width: 65px;">مجموع المشاريع</th>`}
-          </tr>
-        </thead>
-        <tbody>${tableRows}</tbody>
-      </table>
-    `;
-
-    await dispatchExport(format, `${course?.name || 'مقرر'}_النتيجة_النهائية_الكنترول`, "كشف النتيجة النهائية المجمع (الكنترول)", `تمت معالجة وتحجيم الدرجات وتقريبها حسب إعدادات الكنترول المطلوبة. | ${termInfo}`, tableHtml, "landscape");
+  const applyRoundingValue = (val: number, mode: RoundingMode): number => {
+    if (!Number.isFinite(val)) return 0;
+    if (mode === "integer") return Math.round(val);
+    if (mode === "half") return Math.round(val * 2) / 2;
+    if (mode === "decimal") return Math.round(val * 10) / 10;
+    return Math.round(val * 100) / 100;
   };
 
-  const availableSections = Array.from(
-    new Set(students.map(s => getEffectiveSection(s)))
-  ).sort((a, b) => {
-    const numA = parseInt(a, 10);
-    const numB = parseInt(b, 10);
-    if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-    if (!isNaN(numA)) return -1;
-    if (!isNaN(numB)) return 1;
-    return a.localeCompare(b, 'ar');
-  });
+  // Persist grading settings locally automatically
+  useEffect(() => {
+    if (!resolvedParams.id || loading) return;
+    try {
+      localStorage.setItem(
+        `control_settings_${resolvedParams.id}`,
+        JSON.stringify({
+          attendancePoints,
+          maxAttendanceScore,
+          mergeAttendance,
+          countExcusedAsPresent,
+          roundingMethod,
+          projectWeights,
+        })
+      );
+    } catch {}
+  }, [
+    resolvedParams.id,
+    loading,
+    attendancePoints,
+    maxAttendanceScore,
+    mergeAttendance,
+    countExcusedAsPresent,
+    roundingMethod,
+    projectWeights,
+  ]);
+
+  const sortedActiveProjects = useMemo(
+    () => [...projects].sort((a, b) => (Number(a.id) || 0) - (Number(b.id) || 0)),
+    [projects]
+  );
+
+  const availableSections = useMemo(
+    () =>
+      Array.from(new Set(students.map((s) => getEffectiveSection(s)))).sort((a, b) => {
+        const numA = parseInt(a, 10);
+        const numB = parseInt(b, 10);
+        if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
+        if (!isNaN(numA)) return -1;
+        if (!isNaN(numB)) return 1;
+        return a.localeCompare(b, "ar");
+      }),
+    [students, course]
+  );
 
   useEffect(() => {
     if (availableSections.length > 0 && selectedSections.length === 0) {
       setSelectedSections(availableSections);
     }
   }, [availableSections.length]);
+
+  // Unified Grading Engine Rows (used by Live Review, Official Exports, AND Send to Control Portal)
+  const computedGradingRows = useMemo(() => {
+    const isSectionFiltered =
+      selectedSections.length > 0 && selectedSections.length < availableSections.length;
+    const targetStudents =
+      selectedSections.length === 0
+        ? []
+        : isSectionFiltered
+        ? students.filter((s) => selectedSections.includes(getEffectiveSection(s)))
+        : students;
+
+    return targetStudents.map((s) => {
+      const sec = getEffectiveSection(s);
+
+      let presentWeeks = 0;
+      let excusedWeeks = 0;
+      if (weeks.length > 0) {
+        weeks.forEach((w) => {
+          const weekAtts = attendance.filter((a) => {
+            if (String(a.student_id) !== String(s.id)) return false;
+            if (a.date === w.key) return true;
+            if (w.start && w.end && a.date) {
+              const [ay, am, ad] = a.date.split("-").map(Number);
+              const aDate = new Date(ay, am - 1, ad, 12, 0, 0);
+              return aDate >= w.start && aDate <= w.end;
+            }
+            return false;
+          });
+          if (weekAtts.some((a) => a.status === "حاضر")) presentWeeks++;
+          else if (weekAtts.some((a) => a.status === "غياب بعذر")) excusedWeeks++;
+        });
+      } else {
+        presentWeeks = countDistinctPresentWeeks(s.id);
+      }
+
+      const countedWeeks = presentWeeks + (countExcusedAsPresent ? excusedWeeks : 0);
+      let rawAttScore = countedWeeks * (Number(attendancePoints) || 0);
+      if (maxAttendanceScore > 0 && rawAttScore > maxAttendanceScore) {
+        rawAttScore = maxAttendanceScore;
+      }
+      const displayAttendanceScore = applyRoundingValue(rawAttScore, roundingMethod);
+
+      let rawProjectsSum = 0;
+      let weightedProjectsSum = 0;
+      let evaluatedCount = 0;
+      const missingProjectNames: string[] = [];
+      const perProject: Record<
+        string,
+        { hasEval: boolean; raw: number; weighted: number; displayWeighted: number }
+      > = {};
+
+      sortedActiveProjects.forEach((p) => {
+        const ev = evaluations.find(
+          (e) =>
+            String(e.student_id) === String(s.id) &&
+            ((e.project_id && String(e.project_id) === String(p.id)) ||
+              (e.project_name && p.name && String(e.project_name).trim() === String(p.name).trim()))
+        );
+        const hasEval = Boolean(ev && ev.score !== null && ev.score !== undefined);
+        const rawScore = hasEval ? Number(ev.score) || 0 : 0;
+        if (hasEval) evaluatedCount++;
+        else missingProjectNames.push(p.name);
+
+        const maxScore = Number(p.max_score) || 1;
+        const trueWeight =
+          projectWeights[p.id] !== undefined
+            ? Number(projectWeights[p.id]) || 0
+            : Number(p.max_score) || 0;
+
+        const weighted = maxScore > 0 ? (rawScore / maxScore) * trueWeight : 0;
+        const displayWeighted = applyRoundingValue(weighted, roundingMethod);
+
+        rawProjectsSum += rawScore;
+        weightedProjectsSum += weighted;
+
+        perProject[p.id] = {
+          hasEval,
+          raw: rawScore,
+          weighted,
+          displayWeighted,
+        };
+      });
+
+      const projectsOnlyTotal = applyRoundingValue(weightedProjectsSum, roundingMethod);
+      const finalTotal = applyRoundingValue(
+        mergeAttendance ? rawAttScore + weightedProjectsSum : weightedProjectsSum,
+        roundingMethod
+      );
+
+      const isDeprived =
+        sortedActiveProjects.length > 0 ? evaluatedCount === 0 : countedWeeks === 0;
+      const isIncomplete =
+        sortedActiveProjects.length > 0 &&
+        evaluatedCount > 0 &&
+        evaluatedCount < sortedActiveProjects.length;
+
+      let statusLabel = "مستوفٍ";
+      if (isDeprived) {
+        statusLabel = sortedActiveProjects.length > 0 ? "لم يسلّم أي مشروع" : "غياب كامل";
+      } else if (isIncomplete) {
+        statusLabel = `ناقص (${missingProjectNames.length}) مشروع`;
+      }
+
+      return {
+        student: s,
+        id: String(s.id),
+        studentCode: s.student_code ? String(s.student_code) : "—",
+        fullName: String(s.full_name || ""),
+        section: sec,
+        presentWeeks,
+        excusedWeeks,
+        countedWeeks,
+        displayAttendanceScore,
+        perProject,
+        rawProjectsSum: Math.round(rawProjectsSum * 100) / 100,
+        projectsOnlyTotal,
+        finalTotal,
+        missingProjectNames,
+        isDeprived,
+        isIncomplete,
+        statusLabel,
+      };
+    });
+  }, [
+    students,
+    selectedSections,
+    weeks,
+    attendance,
+    evaluations,
+    sortedActiveProjects,
+    attendancePoints,
+    maxAttendanceScore,
+    mergeAttendance,
+    countExcusedAsPresent,
+    projectWeights,
+    roundingMethod,
+    course,
+  ]);
+
+  const gradingAuditStats = useMemo(() => {
+    const totalProjectsWeight = sortedActiveProjects.reduce((acc, p) => {
+      const w =
+        projectWeights[p.id] !== undefined
+          ? Number(projectWeights[p.id]) || 0
+          : Number(p.max_score) || 0;
+      return acc + w;
+    }, 0);
+    const maxPossibleAttendance =
+      maxAttendanceScore > 0
+        ? maxAttendanceScore
+        : weeks.length * (Number(attendancePoints) || 0);
+    const maxTotalCoursework = mergeAttendance
+      ? Math.round((totalProjectsWeight + maxPossibleAttendance) * 100) / 100
+      : Math.round(totalProjectsWeight * 100) / 100;
+
+    const totalStudents = computedGradingRows.length;
+    const deprivedCount = computedGradingRows.filter((r) => r.isDeprived).length;
+    const incompleteCount = computedGradingRows.filter((r) => r.isIncomplete).length;
+    const completeCount = totalStudents - deprivedCount - incompleteCount;
+    const avgScore =
+      totalStudents > 0
+        ? Math.round(
+            (computedGradingRows.reduce((acc, r) => acc + r.finalTotal, 0) / totalStudents) * 10
+          ) / 10
+        : 0;
+
+    return {
+      totalStudents,
+      totalProjectsWeight: Math.round(totalProjectsWeight * 100) / 100,
+      maxPossibleAttendance: Math.round(maxPossibleAttendance * 100) / 100,
+      maxTotalCoursework,
+      deprivedCount,
+      incompleteCount,
+      completeCount,
+      avgScore,
+    };
+  }, [
+    computedGradingRows,
+    sortedActiveProjects,
+    projectWeights,
+    maxAttendanceScore,
+    weeks.length,
+    attendancePoints,
+    mergeAttendance,
+  ]);
+
+  const filteredLedgerRows = useMemo(() => {
+    const q = ledgerSearch.trim().toLowerCase();
+    return computedGradingRows.filter((r) => {
+      if (ledgerFilter === "complete" && (r.isDeprived || r.isIncomplete)) return false;
+      if (ledgerFilter === "incomplete" && !r.isIncomplete) return false;
+      if (ledgerFilter === "deprived" && !r.isDeprived) return false;
+      if (q) {
+        if (!r.fullName.toLowerCase().includes(q) && !r.studentCode.toLowerCase().includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [computedGradingRows, ledgerSearch, ledgerFilter]);
+
+  const handleSaveWeightsToCloud = async () => {
+    if (!course) return;
+    setSavingWeights(true);
+    try {
+      const settingsPayload = {
+        attendancePoints,
+        maxAttendanceScore,
+        mergeAttendance,
+        countExcusedAsPresent,
+        roundingMethod,
+        projectWeights,
+      };
+      const updatedCustom = {
+        ...(course.custom_week_names || {}),
+        __control_settings__: settingsPayload,
+      };
+      const { error } = await supabase
+        .from("courses")
+        .update({ custom_week_names: updatedCustom })
+        .eq("id", resolvedParams.id);
+      if (error) throw error;
+      setCourse({ ...course, custom_week_names: updatedCustom });
+      setDispatchSuccessMsg("تم حفظ أوزان وإعدادات الدرجات بنجاح.");
+      setTimeout(() => setDispatchSuccessMsg(""), 3500);
+    } catch (e: any) {
+      alert("تعذر حفظ الأوزان: " + (e?.message || ""));
+    } finally {
+      setSavingWeights(false);
+    }
+  };
+
+  // Send Computed Grades Package to Control Portal
+  const handleSendToControlPortal = async () => {
+    if (computedGradingRows.length === 0) {
+      alert("لا يوجد طلاب في السكاشن المحددة لإرسال درجاتهم.");
+      return;
+    }
+    setSendingToControl(true);
+    setDispatchSuccessMsg("");
+    try {
+      const availableFields: DispatchedGradeField[] = [
+        {
+          key: "final_total",
+          label: mergeAttendance
+            ? `إجمالي أعمال السنة النهائي المعتمد (من ${gradingAuditStats.maxTotalCoursework})`
+            : `مجموع المشاريع النهائي المعتمد (من ${gradingAuditStats.maxTotalCoursework})`,
+          shortLabel: "إجمالي أعمال السنة",
+          maxScore: gradingAuditStats.maxTotalCoursework,
+        },
+        {
+          key: "projects_total",
+          label: `مجموع المشاريع فقط بعد التحجيم (من ${gradingAuditStats.totalProjectsWeight})`,
+          shortLabel: "مجموع المشاريع",
+          maxScore: gradingAuditStats.totalProjectsWeight,
+        },
+        {
+          key: "attendance_score",
+          label: `درجة الحضور والمواظبة (من ${gradingAuditStats.maxPossibleAttendance})`,
+          shortLabel: "درجة الحضور",
+          maxScore: gradingAuditStats.maxPossibleAttendance,
+        },
+        {
+          key: "attendance_weeks",
+          label: `عدد أسابيع الحضور الفعلي (من ${weeks.length})`,
+          shortLabel: "أسابيع الحضور",
+          maxScore: weeks.length,
+        },
+      ];
+
+      sortedActiveProjects.forEach((p) => {
+        const w =
+          projectWeights[p.id] !== undefined
+            ? Number(projectWeights[p.id]) || 0
+            : Number(p.max_score) || 0;
+        availableFields.push({
+          key: `proj_${p.id}`,
+          label: `مشروع: ${p.name} (من ${w})`,
+          shortLabel: p.name,
+          maxScore: w,
+        });
+      });
+
+      availableFields.push({
+        key: "raw_total",
+        label: "المجموع الخام للمشاريع قبل التحجيم",
+        shortLabel: "المجموع الخام",
+        maxScore: sortedActiveProjects.reduce((a, p) => a + (Number(p.max_score) || 0), 0),
+      });
+
+      const dispatchedStudents: DispatchedStudentRecord[] = computedGradingRows.map((r) => {
+        const scores: Record<string, number> = {
+          final_total: r.finalTotal,
+          projects_total: r.projectsOnlyTotal,
+          attendance_score: r.displayAttendanceScore,
+          attendance_weeks: r.countedWeeks,
+          raw_total: r.rawProjectsSum,
+        };
+        sortedActiveProjects.forEach((p) => {
+          scores[`proj_${p.id}`] = r.perProject[p.id]?.displayWeighted ?? 0;
+        });
+
+        return {
+          studentId: r.id,
+          studentCode: r.studentCode === "—" ? "" : r.studentCode,
+          fullName: r.fullName,
+          section: r.section,
+          isDeprived: r.isDeprived,
+          isIncomplete: r.isIncomplete,
+          statusLabel: r.statusLabel,
+          scores,
+        };
+      });
+
+      const pkg: ControlDispatchPackage = {
+        version: 1,
+        courseId: resolvedParams.id,
+        courseName: course?.name || "",
+        academicYear: course?.academic_year || "",
+        sentAt: new Date().toISOString(),
+        sentBy: instructorName,
+        selectedSections: [...selectedSections],
+        roundingMethod,
+        mergeAttendance,
+        maxTotalScore: gradingAuditStats.maxTotalCoursework,
+        availableFields,
+        students: dispatchedStudents,
+      };
+
+      const settingsPayload = {
+        attendancePoints,
+        maxAttendanceScore,
+        mergeAttendance,
+        countExcusedAsPresent,
+        roundingMethod,
+        projectWeights,
+      };
+
+      if (typeof window !== "undefined") {
+        try {
+          localStorage.setItem(`control_dispatch_${resolvedParams.id}`, JSON.stringify(pkg));
+          localStorage.setItem(
+            `control_settings_${resolvedParams.id}`,
+            JSON.stringify(settingsPayload)
+          );
+        } catch {}
+      }
+
+      if (course) {
+        const updatedCustom = {
+          ...(course.custom_week_names || {}),
+          __control_settings__: settingsPayload,
+          __control_dispatch__: pkg,
+        };
+        const { error } = await supabase
+          .from("courses")
+          .update({ custom_week_names: updatedCustom })
+          .eq("id", resolvedParams.id);
+        if (error) throw error;
+        setCourse({ ...course, custom_week_names: updatedCustom });
+      }
+
+      setLastDispatchedPkg(pkg);
+      setDispatchSuccessMsg(
+        `تم إرسال وحفظ ملف درجات (${dispatchedStudents.length} طالب) في بوابة الكنترول بنجاح.`
+      );
+    } catch (e: any) {
+      console.error("Failed to dispatch grades to Control Portal:", e);
+      alert("حدث خطأ أثناء إرسال ملف الدرجات إلى بوابة الكنترول: " + (e?.message || ""));
+    } finally {
+      setSendingToControl(false);
+    }
+  };
+
+  // --- Report 5: Grading Engine Exports (Detailed / Official Summary / Missing Review) ---
+  const exportGradingSheet = async (
+    variant: "detailed" | "official_summary" | "missing_review",
+    format: "modal" | "word" | "excel" = "modal"
+  ) => {
+    const termInfo = await getTermAndWeekInfo();
+    const secLabel =
+      selectedSections.length === availableSections.length
+        ? "جميع السكاشن"
+        : `السكاشن: ${selectedSections.join(" ، ")}`;
+
+    const columns: ExcelColumnSpec[] = [];
+    const rows: Record<string, any>[] = [];
+    const cellStyles: Record<number, Record<string, ExcelCellStyleHint>> = {};
+    let title = "";
+    let subtitle = "";
+    let filename = "";
+    let orientation: "portrait" | "landscape" = "landscape";
+
+    if (variant === "detailed") {
+      title = "كشف النتيجة النهائية التفصيلي لأعمال السنة";
+      subtitle = `${secLabel} | الدرجة العظمى: ${gradingAuditStats.maxTotalCoursework} ${
+        termInfo ? "| " + termInfo : ""
+      }`;
+      filename = `${course?.name || "مقرر"}_أعمال_السنة_تفصيلي`;
+      orientation = "landscape";
+
+      columns.push(
+        { header: "م", key: "idx", width: 6, align: "center" },
+        { header: "الكود", key: "code", width: 13, align: "center", isCode: true },
+        { header: "اسم الطالب", key: "full_name", width: 30, align: "right" },
+        { header: "السكشن", key: "section", width: 9, align: "center" },
+        {
+          header: "أسابيع الحضور",
+          subHeader: `(من ${weeks.length})`,
+          key: "att_weeks",
+          width: 12,
+          align: "center",
+        },
+        {
+          header: "درجة الحضور",
+          subHeader: `(من ${gradingAuditStats.maxPossibleAttendance})`,
+          key: "att_score",
+          width: 12,
+          align: "center",
+        }
+      );
+
+      sortedActiveProjects.forEach((p) => {
+        const w =
+          projectWeights[p.id] !== undefined ? projectWeights[p.id] : Number(p.max_score) || 0;
+        columns.push({
+          header: p.name,
+          subHeader: `(من ${w})`,
+          key: `proj_${p.id}`,
+          width: 15,
+          align: "center",
+        });
+      });
+
+      columns.push({
+        header: mergeAttendance ? "الإجمالي النهائي المعتمد" : "مجموع المشاريع النهائي",
+        subHeader: `(من ${gradingAuditStats.maxTotalCoursework})`,
+        key: "final_total",
+        width: 18,
+        align: "center",
+        isTotal: true,
+      });
+
+      computedGradingRows.forEach((r, i) => {
+        const rowObj: Record<string, any> = {
+          idx: i + 1,
+          code: r.studentCode,
+          full_name: r.fullName,
+          section: r.section,
+          att_weeks: r.countedWeeks,
+          att_score: r.displayAttendanceScore,
+          final_total: r.finalTotal,
+        };
+        sortedActiveProjects.forEach((p) => {
+          const info = r.perProject[p.id];
+          rowObj[`proj_${p.id}`] = info ? info.displayWeighted : 0;
+          if (!info?.hasEval) {
+            cellStyles[i] = cellStyles[i] || {};
+            cellStyles[i][`proj_${p.id}`] = { bgHex: "FFF1F2", fgHex: "9F1239" };
+          }
+        });
+        if (r.isDeprived) {
+          cellStyles[i] = cellStyles[i] || {};
+          cellStyles[i].final_total = { bgHex: "FEE2E2", fgHex: "991B1B", bold: true };
+        }
+        rows.push(rowObj);
+      });
+    } else if (variant === "official_summary") {
+      title = "كشف تسليم أعمال السنة الرسمي المختصر";
+      subtitle = `${secLabel} | الدرجة النهائية من (${gradingAuditStats.maxTotalCoursework}) ${
+        termInfo ? "| " + termInfo : ""
+      }`;
+      filename = `${course?.name || "مقرر"}_كشف_أعمال_السنة_المختصر`;
+      orientation = "portrait";
+
+      columns.push(
+        { header: "م", key: "idx", width: 7, align: "center" },
+        { header: "كود الطالب", key: "code", width: 14, align: "center", isCode: true },
+        { header: "اسم الطالب", key: "full_name", width: 34, align: "right" },
+        { header: "السكشن", key: "section", width: 10, align: "center" },
+        {
+          header: "درجة أعمال السنة النهائية",
+          subHeader: `(من ${gradingAuditStats.maxTotalCoursework})`,
+          key: "final_total",
+          width: 20,
+          align: "center",
+          isTotal: true,
+        },
+        { header: "ملاحظات", key: "notes", width: 22, align: "center" }
+      );
+
+      computedGradingRows.forEach((r, i) => {
+        rows.push({
+          idx: i + 1,
+          code: r.studentCode,
+          full_name: r.fullName,
+          section: r.section,
+          final_total: r.finalTotal,
+          notes: r.isDeprived ? r.statusLabel : "",
+        });
+        if (r.isDeprived) {
+          cellStyles[i] = {
+            final_total: { bgHex: "FEE2E2", fgHex: "991B1B", bold: true },
+            notes: { bgHex: "FEE2E2", fgHex: "991B1B", bold: true },
+          };
+        }
+      });
+    } else {
+      title = "كشف مراجعة الطلاب المحرومين والناقصين في التقييمات";
+      subtitle = `${secLabel} ${termInfo ? "| " + termInfo : ""}`;
+      filename = `${course?.name || "مقرر"}_مراجعة_المحرومين_والناقصين`;
+      orientation = "portrait";
+
+      columns.push(
+        { header: "م", key: "idx", width: 7, align: "center" },
+        { header: "الكود", key: "code", width: 14, align: "center", isCode: true },
+        { header: "اسم الطالب", key: "full_name", width: 30, align: "right" },
+        { header: "السكشن", key: "section", width: 10, align: "center" },
+        { header: "الحضور", key: "att", width: 12, align: "center" },
+        { header: "الحالة", key: "status", width: 18, align: "center" },
+        { header: "المشاريع غير المقيمة", key: "missing", width: 32, align: "right" }
+      );
+
+      computedGradingRows
+        .filter((r) => r.isDeprived || r.isIncomplete)
+        .forEach((r, i) => {
+          rows.push({
+            idx: i + 1,
+            code: r.studentCode,
+            full_name: r.fullName,
+            section: r.section,
+            att: `${r.presentWeeks}/${weeks.length}`,
+            status: r.isDeprived ? "محروم (0 مشاريع)" : "ناقص تقييمات",
+            missing: r.missingProjectNames.join(" ، ") || "—",
+          });
+          cellStyles[i] = {
+            status: r.isDeprived
+              ? { bgHex: "FEE2E2", fgHex: "991B1B", bold: true }
+              : { bgHex: "FEF3C7", fgHex: "92400E", bold: true },
+          };
+        });
+    }
+
+    if (format === "excel") {
+      await downloadStructuredExcel({
+        filename,
+        courseName: course?.name || "",
+        academicYear: course?.academic_year || "",
+        title,
+        subtitle,
+        instructorName,
+        orientation,
+        columns,
+        rows,
+        cellStyles,
+      });
+      return;
+    }
+
+    const theadHtml = `
+      <thead>
+        <tr>
+          ${columns
+            .map(
+              (c) => `
+            <th style="padding: 5px 4px; font-size: 10.5px; text-align: ${
+              c.align || "center"
+            }; background-color: ${c.isTotal ? "#cbd5e1" : "#e2e8f0"};">
+              <div>${c.header}</div>
+              ${
+                c.subHeader
+                  ? `<div style="font-size: 9px; font-weight: normal; color: #334155; margin-top: 1px;">${c.subHeader}</div>`
+                  : ""
+              }
+            </th>`
+            )
+            .join("")}
+        </tr>
+      </thead>
+    `;
+    const tbodyHtml =
+      rows.length === 0
+        ? `<tr><td colspan="${columns.length}" style="padding: 16px; text-align: center;">لا توجد حالات مسجلة في هذا الكشف</td></tr>`
+        : rows
+            .map((row, rIdx) => {
+              const cells = columns
+                .map((c) => {
+                  const hint = cellStyles[rIdx]?.[c.key];
+                  const bg = hint?.bgHex
+                    ? `#${hint.bgHex}`
+                    : c.isTotal
+                    ? "#f1f5f9"
+                    : "#ffffff";
+                  const fg = hint?.fgHex ? `#${hint.fgHex}` : "#000000";
+                  const fw = c.isTotal || hint?.bold || c.key === "full_name" ? "bold" : "normal";
+                  return `<td style="padding: 4.5px 5px; font-size: 10.5px; text-align: ${
+                    c.align || "center"
+                  }; background-color: ${bg}; color: ${fg}; font-weight: ${fw};">${
+                    row[c.key] ?? ""
+                  }</td>`;
+                })
+                .join("");
+              return `<tr>${cells}</tr>`;
+            })
+            .join("");
+
+    const tableHtml = `<table style="width: 100%; border-collapse: collapse;">${theadHtml}<tbody>${tbodyHtml}</tbody></table>`;
+    await dispatchExport(format, filename, title, subtitle, tableHtml, orientation, false);
+  };
 
   // UI Tabs Definition
   const tabs = [
@@ -1748,92 +2378,180 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
           </div>
         )}
 
-        {/* --- Tab 5: Grading Engine --- */}
+        {/* --- Tab 5: Grading Engine & Dispatch to Control Portal --- */}
         {activeTab === "grading" && (
           <div>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "10px", marginBottom: "10px" }}>
-              <h3 style={{ color: "var(--error-ink)", margin: 0, fontSize: "16px", fontWeight: 600, display: "flex", alignItems: "center", gap: "8px" }}>
+              <h3 style={{ color: "var(--accent-ink)", margin: 0, fontSize: "16px", fontWeight: 600, display: "flex", alignItems: "center", gap: "8px" }}>
                 <Settings size={18} strokeWidth={1.5} />
-                <span>التجميع والكنترول (محرك الدرجات)</span>
+                <span>تجميع وأوزان أعمال السنة (التجهيز لبوابة الكنترول)</span>
               </h3>
               <button
                 type="button"
-                onClick={() => router.push(`/course/${resolvedParams.id}/control`)}
+                onClick={handleSaveWeightsToCloud}
+                disabled={savingWeights}
                 style={{
-                  background: "rgba(239, 68, 68, 0.12)",
-                  color: "var(--error-ink)",
-                  border: "1px solid rgba(239, 68, 68, 0.3)",
+                  background: "var(--surface)",
+                  color: "var(--text)",
+                  border: "1px solid var(--border-light)",
                   padding: "7px 12px",
                   borderRadius: "8px",
                   fontSize: "12.5px",
                   fontWeight: 600,
-                  cursor: "pointer",
+                  cursor: savingWeights ? "not-allowed" : "pointer",
                   display: "inline-flex",
                   alignItems: "center",
                   gap: "6px",
                   margin: 0
                 }}
               >
-                <Shield size={14} strokeWidth={1.5} />
-                <span>فتح بوابة الكنترول المتكاملة</span>
+                <Save size={14} strokeWidth={1.5} />
+                <span>{savingWeights ? "جاري الحفظ..." : "حفظ إعدادات الأوزان"}</span>
               </button>
             </div>
             <p style={{ color: "var(--text-secondary)", fontSize: "13px", lineHeight: 1.6, margin: "0 0 16px 0" }}>
-              هذا المحرك يتيح لك وضع "الدرجة الحقيقية" لكل مشروع. سيقوم النظام تلقائياً بمعادلة الدرجات الكبيرة (مثلاً 30) وتحجيمها لتناسب الدرجة الحقيقية (مثلاً 15).
+              اضبط الأوزان الحقيقية للمشاريع والحضور والتقريب ومراجعة الكشف النهائي، ثم اضغط على <strong>إرسال إلى بوابة الكنترول</strong> لحفظ الدرجات المعتمدة وإنزالها تلقائياً داخل ملف الكنترول الأصلي للكلية.
             </p>
 
-            <div style={{ background: "var(--surface)", padding: "16px", borderRadius: "12px", border: "1px solid var(--border)", marginBottom: "16px" }}>
-              <h4 style={{ margin: "0 0 14px 0", color: "var(--text)", fontSize: "14px", fontWeight: 600, borderBottom: "1px solid var(--border)", paddingBottom: "8px" }}>إعدادات الحضور</h4>
-
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "16px" }}>
-                <div style={{ flex: 1, minWidth: "200px" }}>
-                  <label style={{ display: "block", color: "var(--text-secondary)", fontSize: "13px", marginBottom: "6px" }}>قيمة كل أسبوع حضور فعلي (درجات):</label>
-                  <input
-                    type="number"
-                    step="0.25"
-                    value={attendancePoints}
-                    onChange={(e) => setAttendancePoints(parseFloat(e.target.value) || 0)}
-                    className="tabular-nums"
-                    style={{ width: "100%", padding: "10px 12px", background: "var(--bg-deep)", border: "1px solid var(--border-light)", borderRadius: "8px", color: "var(--text)", fontSize: "15px", outline: "none", boxSizing: "border-box", margin: 0 }}
-                  />
+            {/* End-of-Term Audit KPI Strip */}
+            <div
+              className="tabular-nums"
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))",
+                gap: "10px",
+                marginBottom: "16px",
+              }}
+            >
+              <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "10px", padding: "12px 14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", color: "var(--text-muted)", marginBottom: "4px" }}>
+                  <span>إجمالي طلاب الكشف</span>
+                  <Users size={14} strokeWidth={1.5} color="var(--accent-ink)" />
                 </div>
+                <div style={{ fontSize: "20px", fontWeight: 700 }}>{gradingAuditStats.totalStudents} <span style={{ fontSize: "11.5px", fontWeight: 500, color: "var(--text-muted)" }}>طالب</span></div>
+              </div>
 
-                <div style={{ flex: 1, minWidth: "200px", display: "flex", alignItems: "center" }}>
-                  <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer", color: "var(--text)", fontSize: "13px" }}>
-                    <input
-                      type="checkbox"
-                      checked={mergeAttendance}
-                      onChange={(e) => setMergeAttendance(e.target.checked)}
-                      style={{ width: "18px", height: "18px", accentColor: "var(--primary)" }}
-                    />
-                    <span>دمج الحضور مع أعمال السنة</span>
-                  </label>
+              <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "10px", padding: "12px 14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", color: "var(--text-muted)", marginBottom: "4px" }}>
+                  <span>الدرجة العظمى لأعمال السنة</span>
+                  <Shield size={14} strokeWidth={1.5} color="var(--primary)" />
+                </div>
+                <div style={{ fontSize: "20px", fontWeight: 700, color: "var(--accent-ink)" }}>
+                  {gradingAuditStats.maxTotalCoursework}
+                  <span style={{ fontSize: "11.5px", fontWeight: 500, color: "var(--text-muted)", marginRight: "6px" }}>
+                    (متوسط: {gradingAuditStats.avgScore})
+                  </span>
+                </div>
+              </div>
+
+              <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "10px", padding: "12px 14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", color: "var(--text-muted)", marginBottom: "4px" }}>
+                  <span>مستوفون لجميع المشاريع</span>
+                  <ClipboardCheck size={14} strokeWidth={1.5} color="var(--success-ink)" />
+                </div>
+                <div style={{ fontSize: "20px", fontWeight: 700, color: "var(--success-ink)" }}>
+                  {gradingAuditStats.completeCount}
+                  <span style={{ fontSize: "11.5px", fontWeight: 500, color: "var(--warning-ink)", marginRight: "6px" }}>
+                    ({gradingAuditStats.incompleteCount} ناقص)
+                  </span>
+                </div>
+              </div>
+
+              <div style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "10px", padding: "12px 14px" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontSize: "12px", color: "var(--text-muted)", marginBottom: "4px" }}>
+                  <span>محرومون / بلا أي مشروع</span>
+                  <AlertTriangle size={14} strokeWidth={1.5} color="var(--error-ink)" />
+                </div>
+                <div style={{ fontSize: "20px", fontWeight: 700, color: gradingAuditStats.deprivedCount > 0 ? "var(--error-ink)" : "var(--success-ink)" }}>
+                  {gradingAuditStats.deprivedCount} <span style={{ fontSize: "11.5px", fontWeight: 500, color: "var(--text-muted)" }}>حالة</span>
                 </div>
               </div>
             </div>
 
-            <div style={{ background: "var(--surface)", padding: "16px", borderRadius: "12px", border: "1px solid var(--border)", marginBottom: "16px" }}>
-              <h4 style={{ margin: "0 0 14px 0", color: "var(--text)", fontSize: "14px", fontWeight: 600, borderBottom: "1px solid var(--border)", paddingBottom: "8px" }}>إعدادات أوزان المشاريع</h4>
+            {/* Attendance Settings */}
+            <div style={{ background: "var(--surface)", padding: "16px", borderRadius: "12px", border: "1px solid var(--border)", marginBottom: "14px" }}>
+              <h4 style={{ margin: "0 0 14px 0", color: "var(--text)", fontSize: "14px", fontWeight: 600, borderBottom: "1px solid var(--border)", paddingBottom: "8px" }}>1. إعدادات الحضور والمواظبة</h4>
 
-              {projects.length === 0 ? (
-                <div style={{ color: "var(--text-muted)", textAlign: "center", padding: "12px", fontSize: "13px" }}>لا يوجد مشاريع حتى الآن</div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", gap: "14px", marginBottom: "12px" }}>
+                <div>
+                  <label style={{ display: "block", color: "var(--text-secondary)", fontSize: "12.5px", marginBottom: "6px" }}>قيمة كل أسبوع حضور فعلي (درجات):</label>
+                  <input
+                    type="number"
+                    step="0.25"
+                    min="0"
+                    value={attendancePoints}
+                    onChange={(e) => setAttendancePoints(parseFloat(e.target.value) || 0)}
+                    className="tabular-nums"
+                    style={{ width: "100%", padding: "9px 12px", background: "var(--bg-deep)", border: "1px solid var(--border-light)", borderRadius: "8px", color: "var(--text)", fontSize: "14px", outline: "none", boxSizing: "border-box", margin: 0 }}
+                  />
+                </div>
+
+                <div>
+                  <label style={{ display: "block", color: "var(--text-secondary)", fontSize: "12.5px", marginBottom: "6px" }}>الحد الأقصى لدرجة الحضور (0 = بدون سقف):</label>
+                  <input
+                    type="number"
+                    step="0.5"
+                    min="0"
+                    value={maxAttendanceScore}
+                    onChange={(e) => setMaxAttendanceScore(parseFloat(e.target.value) || 0)}
+                    className="tabular-nums"
+                    style={{ width: "100%", padding: "9px 12px", background: "var(--bg-deep)", border: "1px solid var(--border-light)", borderRadius: "8px", color: "var(--text)", fontSize: "14px", outline: "none", boxSizing: "border-box", margin: 0 }}
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "18px", fontSize: "13px" }}>
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", color: "var(--text)" }}>
+                  <input
+                    type="checkbox"
+                    checked={mergeAttendance}
+                    onChange={(e) => setMergeAttendance(e.target.checked)}
+                    style={{ width: "17px", height: "17px", accentColor: "var(--primary)" }}
+                  />
+                  <span>دمج الحضور ضمن المجموع النهائي لأعمال السنة</span>
+                </label>
+
+                <label style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer", color: "var(--text)" }}>
+                  <input
+                    type="checkbox"
+                    checked={countExcusedAsPresent}
+                    onChange={(e) => setCountExcusedAsPresent(e.target.checked)}
+                    style={{ width: "17px", height: "17px", accentColor: "var(--primary)" }}
+                  />
+                  <span>احتساب الأسابيع المسجلة (غياب بعذر) ضمن درجة الحضور</span>
+                </label>
+              </div>
+            </div>
+
+            {/* Project Weights */}
+            <div style={{ background: "var(--surface)", padding: "16px", borderRadius: "12px", border: "1px solid var(--border)", marginBottom: "14px" }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", borderBottom: "1px solid var(--border)", paddingBottom: "8px", marginBottom: "14px" }}>
+                <h4 style={{ margin: 0, color: "var(--text)", fontSize: "14px", fontWeight: 600 }}>2. إعدادات أوزان المشاريع ({sortedActiveProjects.length})</h4>
+                <span className="tabular-nums" style={{ fontSize: "12.5px", color: "var(--accent-ink)", fontWeight: 600 }}>
+                  إجمالي أوزان المشاريع: {gradingAuditStats.totalProjectsWeight} درجة
+                </span>
+              </div>
+
+              {sortedActiveProjects.length === 0 ? (
+                <div style={{ color: "var(--text-muted)", textAlign: "center", padding: "12px", fontSize: "13px" }}>لا يوجد مشاريع نشطة حتى الآن</div>
               ) : (
                 <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                  {projects.map(p => (
-                    <div key={p.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--bg-deep)", padding: "10px 14px", borderRadius: "8px", border: "1px solid var(--border)" }}>
+                  {sortedActiveProjects.map(p => (
+                    <div key={p.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", background: "var(--bg-deep)", padding: "10px 14px", borderRadius: "8px", border: "1px solid var(--border)", flexWrap: "wrap", gap: "10px" }}>
                       <div style={{ flex: 1 }}>
                         <div style={{ color: "var(--text)", fontWeight: 600, fontSize: "14px" }}>{p.name}</div>
-                        <div className="tabular-nums" style={{ color: "var(--text-muted)", fontSize: "12px" }}>المسجلة حالياً من: {p.max_score}</div>
+                        <div className="tabular-nums" style={{ color: "var(--text-muted)", fontSize: "12px" }}>الدرجة المرصودة أثناء التيرم من: {p.max_score}</div>
                       </div>
                       <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
                         <span style={{ color: "var(--text-secondary)", fontSize: "12px" }}>الدرجة الحقيقية:</span>
                         <input
                           type="number"
                           step="0.5"
+                          min="0"
                           value={projectWeights[p.id] !== undefined ? projectWeights[p.id] : p.max_score}
                           onChange={(e) => setProjectWeights(prev => ({ ...prev, [p.id]: parseFloat(e.target.value) || 0 }))}
                           className="tabular-nums"
-                          style={{ width: "80px", padding: "7px 8px", background: "var(--surface)", border: "1px solid var(--border-light)", borderRadius: "8px", color: "var(--accent-ink)", fontWeight: 600, fontSize: "14px", textAlign: "center", outline: "none", margin: 0 }}
+                          style={{ width: "84px", padding: "7px 8px", background: "var(--surface)", border: "1px solid var(--border-light)", borderRadius: "8px", color: "var(--accent-ink)", fontWeight: 600, fontSize: "14px", textAlign: "center", outline: "none", margin: 0 }}
                         />
                       </div>
                     </div>
@@ -1842,39 +2560,285 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
               )}
             </div>
 
-            <div style={{ background: "var(--surface)", padding: "16px", borderRadius: "12px", border: "1px solid var(--border)", marginBottom: "16px" }}>
-              <h4 style={{ margin: "0 0 14px 0", color: "var(--text)", fontSize: "14px", fontWeight: 600, borderBottom: "1px solid var(--border)", paddingBottom: "8px" }}>إعدادات التقريب النهائي</h4>
-              <div style={{ display: "flex", gap: "14px", flexWrap: "wrap", fontSize: "13px" }}>
+            {/* Rounding Settings */}
+            <div style={{ background: "var(--surface)", padding: "16px", borderRadius: "12px", border: "1px solid var(--border)", marginBottom: "14px" }}>
+              <h4 style={{ margin: "0 0 12px 0", color: "var(--text)", fontSize: "14px", fontWeight: 600, borderBottom: "1px solid var(--border)", paddingBottom: "8px" }}>3. نظام التقريب النهائي</h4>
+              <div style={{ display: "flex", gap: "16px", flexWrap: "wrap", fontSize: "13px" }}>
                 <label style={{ display: "flex", alignItems: "center", gap: "6px", color: "var(--text)", cursor: "pointer" }}>
-                  <input type="radio" name="rounding" checked={roundingMethod === 'integer'} onChange={() => setRoundingMethod('integer')} style={{ accentColor: "var(--primary)" }} />
+                  <input type="radio" name="rounding" checked={roundingMethod === "integer"} onChange={() => setRoundingMethod("integer")} style={{ accentColor: "var(--primary)" }} />
                   <span>لأقرب عدد صحيح (مثال: 15)</span>
                 </label>
                 <label style={{ display: "flex", alignItems: "center", gap: "6px", color: "var(--text)", cursor: "pointer" }}>
-                  <input type="radio" name="rounding" checked={roundingMethod === 'decimal'} onChange={() => setRoundingMethod('decimal')} style={{ accentColor: "var(--primary)" }} />
-                  <span>علامة عشرية (مثال: 14.5)</span>
+                  <input type="radio" name="rounding" checked={roundingMethod === "half"} onChange={() => setRoundingMethod("half")} style={{ accentColor: "var(--primary)" }} />
+                  <span>لأقرب نصف درجة (مثال: 14.5)</span>
                 </label>
                 <label style={{ display: "flex", alignItems: "center", gap: "6px", color: "var(--text)", cursor: "pointer" }}>
-                  <input type="radio" name="rounding" checked={roundingMethod === 'none'} onChange={() => setRoundingMethod('none')} style={{ accentColor: "var(--primary)" }} />
+                  <input type="radio" name="rounding" checked={roundingMethod === "decimal"} onChange={() => setRoundingMethod("decimal")} style={{ accentColor: "var(--primary)" }} />
+                  <span>علامة عشرية (مثال: 14.3)</span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: "6px", color: "var(--text)", cursor: "pointer" }}>
+                  <input type="radio" name="rounding" checked={roundingMethod === "none"} onChange={() => setRoundingMethod("none")} style={{ accentColor: "var(--primary)" }} />
                   <span>بدون تقريب</span>
                 </label>
               </div>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginBottom: "8px" }}>
-              <button type="button" onClick={() => printGradingReport("word")} style={{ background: "#1d4ed8", color: "#ffffff", border: "1px solid #3b82f6", padding: "13px", borderRadius: "10px", fontSize: "14px", fontWeight: 600, display: "flex", justifyContent: "center", alignItems: "center", gap: "7px", cursor: "pointer", margin: 0 }}>
-                <FileText size={16} strokeWidth={1.6} />
-                <span>تحميل الكشف Word</span>
+            {/* Toggleable Live Grades Review Table */}
+            <div style={{ background: "var(--surface)", borderRadius: "12px", border: "1px solid var(--border)", marginBottom: "16px", overflow: "hidden" }}>
+              <button
+                type="button"
+                onClick={() => setShowLiveLedger(!showLiveLedger)}
+                style={{
+                  width: "100%",
+                  background: "transparent",
+                  color: "var(--text)",
+                  border: "none",
+                  padding: "14px 16px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  cursor: "pointer",
+                  fontSize: "13.5px",
+                  fontWeight: 600,
+                  margin: 0,
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: "8px" }}>
+                  <Eye size={16} strokeWidth={1.5} color="var(--accent-ink)" />
+                  <span>معاينة ومراجعة جدول الدرجات النهائية قبل التصدير أو الإرسال ({computedGradingRows.length} طالب)</span>
+                </span>
+                <span style={{ fontSize: "12px", color: "var(--accent-ink)" }}>
+                  {showLiveLedger ? "إخفاء الجدول" : "عرض الجدول"}
+                </span>
               </button>
-              <button type="button" onClick={() => printGradingReport("excel")} style={{ background: "#059669", color: "#ffffff", border: "1px solid #10b981", padding: "13px", borderRadius: "10px", fontSize: "14px", fontWeight: 600, display: "flex", justifyContent: "center", alignItems: "center", gap: "7px", cursor: "pointer", margin: 0 }}>
-                <FileSpreadsheet size={16} strokeWidth={1.6} />
-                <span>تحميل الكشف Excel</span>
-              </button>
+
+              {showLiveLedger && (
+                <div style={{ padding: "0 14px 14px 14px", borderTop: "1px solid var(--border)" }}>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: "8px", justifyContent: "space-between", alignItems: "center", padding: "12px 0" }}>
+                    <div style={{ position: "relative", flex: "1 1 200px" }}>
+                      <Search size={14} strokeWidth={1.5} style={{ position: "absolute", right: "10px", top: "50%", transform: "translateY(-50%)", color: "var(--text-muted)" }} />
+                      <input
+                        type="text"
+                        value={ledgerSearch}
+                        onChange={(e) => setLedgerSearch(e.target.value)}
+                        placeholder="بحث بالاسم أو الكود..."
+                        style={{ width: "100%", padding: "8px 32px 8px 10px", background: "var(--bg-deep)", border: "1px solid var(--border-light)", borderRadius: "7px", color: "var(--text)", fontSize: "12.5px", boxSizing: "border-box", margin: 0 }}
+                      />
+                    </div>
+                    <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
+                      <Filter size={13} strokeWidth={1.5} color="var(--text-muted)" />
+                      {[
+                        { id: "all", label: `الكل (${computedGradingRows.length})` },
+                        { id: "complete", label: `مستوفٍ (${gradingAuditStats.completeCount})` },
+                        { id: "incomplete", label: `ناقص (${gradingAuditStats.incompleteCount})` },
+                        { id: "deprived", label: `محروم (${gradingAuditStats.deprivedCount})` },
+                      ].map((f) => (
+                        <button
+                          key={f.id}
+                          type="button"
+                          onClick={() => setLedgerFilter(f.id as any)}
+                          className="tabular-nums"
+                          style={{
+                            background: ledgerFilter === f.id ? "var(--primary)" : "var(--bg-deep)",
+                            color: ledgerFilter === f.id ? "#fff" : "var(--text-secondary)",
+                            border: "1px solid var(--border-light)",
+                            padding: "5px 9px",
+                            borderRadius: "6px",
+                            fontSize: "11.5px",
+                            cursor: "pointer",
+                            margin: 0,
+                          }}
+                        >
+                          {f.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="tabular-nums" style={{ overflowX: "auto", maxHeight: "360px", border: "1px solid var(--border)", borderRadius: "8px" }}>
+                    <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px", minWidth: "620px" }}>
+                      <thead>
+                        <tr style={{ background: "var(--bg-deep)", borderBottom: "1px solid var(--border)", position: "sticky", top: 0 }}>
+                          <th style={{ padding: "8px 6px", textAlign: "center" }}>#</th>
+                          <th style={{ padding: "8px 6px", textAlign: "center" }}>الكود</th>
+                          <th style={{ padding: "8px 8px", textAlign: "right" }}>اسم الطالب</th>
+                          <th style={{ padding: "8px 6px", textAlign: "center" }}>س</th>
+                          <th style={{ padding: "8px 6px", textAlign: "center" }}>الحضور</th>
+                          {sortedActiveProjects.map((p) => (
+                            <th key={p.id} style={{ padding: "8px 6px", textAlign: "center" }}>{p.name}</th>
+                          ))}
+                          <th style={{ padding: "8px 8px", textAlign: "center", color: "var(--accent-ink)" }}>المجموع</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {filteredLedgerRows.map((r, idx) => (
+                          <tr key={r.id} style={{ borderBottom: "1px solid var(--border)" }}>
+                            <td style={{ padding: "7px 6px", textAlign: "center", color: "var(--text-muted)" }}>{idx + 1}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center" }}>{r.studentCode}</td>
+                            <td style={{ padding: "7px 8px", textAlign: "right", fontWeight: 600 }}>{r.fullName}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center" }}>{r.section}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center" }}>{r.displayAttendanceScore}</td>
+                            {sortedActiveProjects.map((p) => {
+                              const c = r.perProject[p.id];
+                              return (
+                                <td key={p.id} style={{ padding: "7px 6px", textAlign: "center", color: c?.hasEval ? "var(--text)" : "var(--error-ink)" }}>
+                                  {c?.hasEval ? c.displayWeighted : "—"}
+                                </td>
+                              );
+                            })}
+                            <td style={{ padding: "7px 8px", textAlign: "center", fontWeight: 700, color: r.isDeprived ? "var(--error-ink)" : "var(--accent-ink)" }}>
+                              {r.finalTotal}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
             </div>
 
-            <button type="button" onClick={() => printGradingReport("modal")} style={{ width: "100%", background: "var(--primary)", color: "#ffffff", border: "1px solid var(--primary)", padding: "13px", borderRadius: "10px", fontSize: "14px", fontWeight: 500, display: "flex", justifyContent: "center", alignItems: "center", gap: "8px", cursor: "pointer", margin: 0 }}>
-              <Printer size={17} strokeWidth={1.5} />
-              <span>طباعة تقرير الكنترول أو تحميل PDF</span>
-            </button>
+            {/* Export Cards inside Reports (Word + Excel + PDF) */}
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "12px", marginBottom: "18px" }}>
+              {[
+                {
+                  id: "detailed" as const,
+                  title: "كشف أعمال السنة النهائي التفصيلي",
+                  sub: "يشمل الحضور ودرجات المشاريع المحجمة والمجموع",
+                },
+                {
+                  id: "official_summary" as const,
+                  title: "كشف أعمال السنة الرسمي المختصر",
+                  sub: "الكود والاسم والسكشن والدرجة النهائية فقط",
+                },
+                {
+                  id: "missing_review" as const,
+                  title: `كشف مراجعة المحرومين والناقصين (${gradingAuditStats.deprivedCount + gradingAuditStats.incompleteCount})`,
+                  sub: "الطلاب غير المستوفين مع أسماء المشاريع الناقصة",
+                },
+              ].map((rep) => (
+                <div key={rep.id} style={{ background: "var(--surface)", border: "1px solid var(--border)", borderRadius: "10px", padding: "14px", display: "flex", flexDirection: "column", justifyContent: "space-between", gap: "10px" }}>
+                  <div>
+                    <div style={{ fontSize: "13.5px", fontWeight: 600, color: "var(--text)", marginBottom: "4px" }}>{rep.title}</div>
+                    <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>{rep.sub}</div>
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: "6px" }}>
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
+                      <button type="button" onClick={() => exportGradingSheet(rep.id, "word")} style={{ background: "#1d4ed8", color: "#fff", border: "1px solid #3b82f6", padding: "9px", borderRadius: "7px", fontSize: "12.5px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                        <FileText size={14} strokeWidth={1.6} />
+                        <span>تحميل Word</span>
+                      </button>
+                      <button type="button" onClick={() => exportGradingSheet(rep.id, "excel")} style={{ background: "#059669", color: "#fff", border: "1px solid #10b981", padding: "9px", borderRadius: "7px", fontSize: "12.5px", fontWeight: 600, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}>
+                        <FileSpreadsheet size={14} strokeWidth={1.6} />
+                        <span>تحميل Excel</span>
+                      </button>
+                    </div>
+                    <button type="button" onClick={() => exportGradingSheet(rep.id, "modal")} style={{ width: "100%", background: "var(--bg-deep)", color: "var(--text)", border: "1px solid var(--border-light)", padding: "8px", borderRadius: "7px", fontSize: "12px", fontWeight: 500, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "6px", margin: 0 }}>
+                      <Printer size={14} strokeWidth={1.5} />
+                      <span>طباعة / PDF</span>
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            {/* ==============================================================
+                PRIMARY ACTION: SEND FINALIZED GRADES TO CONTROL PORTAL
+               ============================================================== */}
+            <div
+              style={{
+                background: "var(--surface)",
+                border: "1.5px solid rgba(239, 68, 68, 0.38)",
+                borderRadius: "14px",
+                padding: "18px",
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "10px", flexWrap: "wrap", marginBottom: "10px" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: "10px" }}>
+                  <div style={{ width: "38px", height: "38px", borderRadius: "10px", background: "rgba(239, 68, 68, 0.12)", border: "1px solid rgba(239, 68, 68, 0.3)", display: "flex", alignItems: "center", justifyContent: "center", color: "var(--error-ink)", flexShrink: 0 }}>
+                    <Shield size={20} strokeWidth={1.5} />
+                  </div>
+                  <div>
+                    <div style={{ fontSize: "15px", fontWeight: 700, color: "var(--text)" }}>
+                      إرسال الدرجات المعتمدة إلى بوابة الكنترول
+                    </div>
+                    <div style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}>
+                      يحفظ ملف الدرجات النهائي داخل بوابة الكنترول لتتمكن من رفع شيت الكنترول الأصلي وإنزال درجة كل طالب في خانته تلقائياً.
+                    </div>
+                  </div>
+                </div>
+
+                {lastDispatchedPkg && (
+                  <span className="tabular-nums" style={{ fontSize: "11.5px", padding: "4px 10px", borderRadius: "6px", background: "rgba(16, 185, 129, 0.12)", border: "1px solid rgba(16, 185, 129, 0.3)", color: "var(--success-ink)" }}>
+                    محفوظ بالكنترول ({lastDispatchedPkg.students.length} طالب — {new Date(lastDispatchedPkg.sentAt).toLocaleString("ar-EG", { dateStyle: "short", timeStyle: "short" })})
+                  </span>
+                )}
+              </div>
+
+              {dispatchSuccessMsg && (
+                <div style={{ margin: "10px 0", padding: "10px 12px", borderRadius: "8px", background: "rgba(16, 185, 129, 0.12)", border: "1px solid rgba(16, 185, 129, 0.3)", color: "var(--success-ink)", fontSize: "13px", display: "flex", alignItems: "center", gap: "8px" }}>
+                  <CheckCircle2 size={16} strokeWidth={1.5} />
+                  <span>{dispatchSuccessMsg}</span>
+                </div>
+              )}
+
+              <div style={{ display: "flex", gap: "10px", flexWrap: "wrap", marginTop: "12px" }}>
+                <button
+                  type="button"
+                  onClick={handleSendToControlPortal}
+                  disabled={sendingToControl || computedGradingRows.length === 0}
+                  style={{
+                    flex: "2 1 240px",
+                    background: "#dc2626",
+                    color: "#ffffff",
+                    border: "1px solid #ef4444",
+                    padding: "13px 16px",
+                    borderRadius: "10px",
+                    fontSize: "14.5px",
+                    fontWeight: 700,
+                    cursor: sendingToControl ? "not-allowed" : "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: "8px",
+                    margin: 0,
+                  }}
+                >
+                  <Send size={17} strokeWidth={1.6} />
+                  <span>
+                    {sendingToControl
+                      ? "جاري الإرسال والحفظ في بوابة الكنترول..."
+                      : lastDispatchedPkg
+                      ? "تحديث وإعادة إرسال الدرجات إلى بوابة الكنترول"
+                      : "إرسال إلى بوابة الكنترول"}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => router.push(`/course/${resolvedParams.id}/control`)}
+                  style={{
+                    flex: "1 1 190px",
+                    background: "var(--bg-deep)",
+                    color: "var(--text)",
+                    border: "1px solid var(--border-light)",
+                    padding: "13px 14px",
+                    borderRadius: "10px",
+                    fontSize: "13.5px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: "6px",
+                    margin: 0,
+                  }}
+                >
+                  <span>فتح بوابة الكنترول</span>
+                  <ArrowLeft size={15} strokeWidth={1.6} />
+                </button>
+              </div>
+            </div>
           </div>
         )}
 

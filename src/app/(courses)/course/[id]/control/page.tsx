@@ -1,1011 +1,635 @@
 "use client";
 
-import { useEffect, useMemo, useState, use } from "react";
+import { useEffect, useMemo, useRef, useState, use } from "react";
 import { useRouter } from "next/navigation";
 import {
+  AlertCircle,
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Check,
   CheckCircle2,
-  ClipboardCheck,
+  Download,
+  Eye,
   FileSpreadsheet,
   FileText,
-  Filter,
-  FolderKanban,
-  Printer,
-  Save,
+  Info,
+  Link2,
+  Plus,
+  RefreshCw,
   Search,
-  Settings2,
   Shield,
-  Table2,
-  Users,
-  X,
+  Trash2,
+  Upload,
+  UserCheck,
+  UserX,
 } from "lucide-react";
 import { supabase } from "@/lib/core/supabase";
-import { getCurrentWeekRange } from "@/lib/core/dateHelpers";
-import { getTermAndWeekInfo } from "@/lib/core/termHelper";
-import { formatInstructorTitle } from "@/lib/courses/academicHelper";
-import { downloadPdf } from "@/lib/courses/downloadPdf";
+import {
+  buildColumnsForHeaderRow,
+  ColumnGradeMapping,
+  ControlDispatchPackage,
+  detectLikelyNameAndCodeColumns,
+  DispatchedStudentRecord,
+  injectGradesAndDownloadWorkbook,
+  matchControlSheetRows,
+  MatchedControlRow,
+  ParsedControlWorkbook,
+  parseUploadedControlFile,
+} from "@/lib/courses/controlSheetEngine";
 import {
   downloadStructuredExcel,
   downloadWordFromHtml,
-  ExcelCellStyleHint,
   ExcelColumnSpec,
 } from "@/lib/courses/exportReportFiles";
-
-type RoundingMode = "integer" | "half" | "decimal" | "none";
-
-interface ControlSettingsState {
-  attendancePoints: number;
-  maxAttendanceScore: number; // 0 = no cap
-  mergeAttendance: boolean;
-  countExcusedAsPresent: boolean;
-  roundingMethod: RoundingMode;
-  projectWeights: Record<string, number>;
-}
-
-async function fetchAllSupabaseRows(fetchPage: (from: number, to: number) => any) {
-  let all: any[] = [];
-  let from = 0;
-  const pageSize = 1000;
-  while (true) {
-    const res = await fetchPage(from, from + pageSize - 1);
-    const data = (res as any)?.data;
-    if ((res as any)?.error || !data || data.length === 0) break;
-    all = all.concat(data);
-    if (data.length < pageSize) break;
-    from += pageSize;
-  }
-  return all;
-}
-
-function applyRounding(val: number, mode: RoundingMode): number {
-  if (!Number.isFinite(val)) return 0;
-  if (mode === "integer") return Math.round(val);
-  if (mode === "half") return Math.round(val * 2) / 2;
-  if (mode === "decimal") return Math.round(val * 10) / 10;
-  return Math.round(val * 100) / 100;
-}
 
 export default function ControlPage({ params }: { params: Promise<{ id: string }> }) {
   const router = useRouter();
   const resolvedParams = use(params);
   const courseId = resolvedParams.id;
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [loading, setLoading] = useState(true);
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [saveBanner, setSaveBanner] = useState<string>("");
-  const [busyExportKey, setBusyExportKey] = useState<string | null>(null);
-
-  const [activeView, setActiveView] = useState<"exports" | "ledger" | "settings">("exports");
-
   const [course, setCourse] = useState<any>(null);
-  const [students, setStudents] = useState<any[]>([]);
-  const [attendance, setAttendance] = useState<any[]>([]);
-  const [projects, setProjects] = useState<any[]>([]);
-  const [evaluations, setEvaluations] = useState<any[]>([]);
-  const [weeks, setWeeks] = useState<
-    { key: string; name: string; subtitle: string; start: Date; end: Date }[]
-  >([]);
-  const [instructorName, setInstructorName] = useState<string>("........................");
+  const [savedPackage, setSavedPackage] = useState<ControlDispatchPackage | null>(null);
+  const [showSavedPreview, setShowSavedPreview] = useState(false);
 
-  const [selectedSections, setSelectedSections] = useState<string[]>([]);
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "complete" | "incomplete" | "deprived">(
-    "all"
+  // Uploaded Official Control Workbook State
+  const [parsingFile, setParsingFile] = useState(false);
+  const [parseError, setParseError] = useState<string>("");
+  const [workbookData, setWorkbookData] = useState<ParsedControlWorkbook | null>(null);
+  const [selectedSheetIdx, setSelectedSheetIdx] = useState<number>(0);
+  const [headerRowNumber, setHeaderRowNumber] = useState<number>(1);
+  const [nameColNumber, setNameColNumber] = useState<number | null>(null);
+  const [codeColNumber, setCodeColNumber] = useState<number | null>(null);
+
+  // Grade -> Column Mappings
+  const [mappings, setMappings] = useState<ColumnGradeMapping[]>([
+    { id: "map_1", sourceFieldKey: "final_total", targetColNumber: null },
+  ]);
+  const [unmatchedPolicy, setUnmatchedPolicy] = useState<"leave_unchanged" | "write_zero">(
+    "leave_unchanged"
   );
 
-  // Control Grading Settings
-  const [attendancePoints, setAttendancePoints] = useState<number>(1);
-  const [maxAttendanceScore, setMaxAttendanceScore] = useState<number>(0);
-  const [mergeAttendance, setMergeAttendance] = useState<boolean>(true);
-  const [countExcusedAsPresent, setCountExcusedAsPresent] = useState<boolean>(false);
-  const [projectWeights, setProjectWeights] = useState<Record<string, number>>({});
-  const [roundingMethod, setRoundingMethod] = useState<RoundingMode>("integer");
+  // Matching Results & Review Table State
+  const [matchedRows, setMatchedRows] = useState<MatchedControlRow[]>([]);
+  const [matchSearch, setMatchSearch] = useState<string>("");
+  const [matchFilter, setMatchFilter] = useState<
+    "all_students" | "confirmed" | "needs_review" | "unmatched"
+  >("all_students");
+  const [showMissingFromSheet, setShowMissingFromSheet] = useState<boolean>(false);
+
+  // Export State
+  const [downloadingControl, setDownloadingControl] = useState(false);
+  const [downloadDoneInfo, setDownloadDoneInfo] = useState<string>("");
 
   useEffect(() => {
-    fetchControlData();
+    loadSavedControlPackage();
   }, [courseId]);
 
-  const getEffectiveSection = (s: any, courseObj: any = course): string => {
-    const override = courseObj?.student_section_overrides?.[s.id];
-    if (override !== undefined && override !== null && String(override).trim() !== "") {
-      return String(override).trim();
-    }
-    return s.section ? String(s.section).trim() : "تخلفات";
-  };
-
-  const fetchControlData = async () => {
+  const loadSavedControlPackage = async () => {
     setLoading(true);
+    // Instant local cache fallback first
+    if (typeof window !== "undefined") {
+      try {
+        const localPkg = localStorage.getItem(`control_dispatch_${courseId}`);
+        if (localPkg) {
+          const parsed = JSON.parse(localPkg);
+          if (parsed && Array.isArray(parsed.students)) {
+            setSavedPackage(parsed);
+          }
+        }
+      } catch {}
+    }
+
     try {
-      const [courseRes, userRes, systemTermsRes] = await Promise.all([
-        supabase.from("courses").select("*").eq("id", courseId).single(),
-        supabase.auth.getUser(),
-        fetch("/api/public/settings", { cache: "no-store" })
-          .then((r) => (r.ok ? r.json() : null))
-          .catch(() => null),
-      ]);
+      const { data: courseData } = await supabase
+        .from("courses")
+        .select("*")
+        .eq("id", courseId)
+        .single();
 
-      const courseData = courseRes.data;
-      if (courseData) setCourse(courseData);
-
-      const [allAttendance, allEvaluations, allYearStudents, makeupRes, profileRes] =
-        await Promise.all([
-          fetchAllSupabaseRows((from, to) =>
-            supabase
-              .from("attendance")
-              .select("student_id, date, status, note, course_id, id")
-              .eq("course_id", courseId)
-              .range(from, to)
-          ),
-          fetchAllSupabaseRows((from, to) =>
-            supabase.from("evaluations").select("*").eq("course_id", courseId).range(from, to)
-          ),
-          courseData
-            ? fetchAllSupabaseRows((from, to) =>
-                supabase
-                  .from("students")
-                  .select("id, full_name, student_code, academic_year, section, is_active")
-                  .eq("academic_year", courseData.academic_year)
-                  .eq("is_active", true)
-                  .range(from, to)
-              )
-            : Promise.resolve([]),
-          courseData?.makeup_students?.length > 0
-            ? supabase
-                .from("students")
-                .select("id, full_name, student_code, academic_year, section, is_active")
-                .in("id", courseData.makeup_students)
-                .eq("is_active", true)
-            : Promise.resolve({ data: [] }),
-          userRes.data?.user
-            ? supabase
-                .from("profiles")
-                .select("full_name, degree, role")
-                .eq("id", userRes.data.user.id)
-                .single()
-            : Promise.resolve({ data: null }),
-        ]);
-
-      const makeupIds = courseData?.makeup_students || [];
-      const excluded = courseData?.excluded_students || [];
-      const courseSections =
-        Array.isArray(courseData?.sections) && courseData.sections.length > 0
-          ? courseData.sections.map((s: string) => String(s).trim())
-          : null;
-
-      const mergedStudents = [...(allYearStudents || []), ...(makeupRes.data || [])]
-        .filter((s: any, index: number, self: any[]) => {
-          if (s.is_active === false) return false;
-          if (excluded.includes(s.id)) return false;
-          if (index !== self.findIndex((t) => t.id === s.id)) return false;
-          const effSec = getEffectiveSection(s, courseData);
-          if (courseSections && !makeupIds.includes(s.id)) {
-            if (!courseSections.includes(effSec)) return false;
-          }
-          return true;
-        })
-        .sort((a, b) => {
-          const secA = parseInt(getEffectiveSection(a, courseData), 10) || 999;
-          const secB = parseInt(getEffectiveSection(b, courseData), 10) || 999;
-          if (secA !== secB) return secA - secB;
-          return a.full_name.localeCompare(b.full_name, "ar");
-        });
-
-      setStudents(mergedStudents);
-
-      const uniqueSecs = Array.from(
-        new Set(mergedStudents.map((s: any) => getEffectiveSection(s, courseData)))
-      ).sort((a: string, b: string) => {
-        const numA = parseInt(a, 10);
-        const numB = parseInt(b, 10);
-        if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-        if (!isNaN(numA)) return -1;
-        if (!isNaN(numB)) return 1;
-        return a.localeCompare(b, "ar");
-      });
-      setSelectedSections(uniqueSecs);
-
-      if (userRes.data?.user) {
-        const profile = profileRes.data;
-        if (profile && profile.full_name) {
-          setInstructorName(formatInstructorTitle(profile));
-        } else {
-          setInstructorName(userRes.data.user.email || "........................");
-        }
-      }
-
-      setAttendance(allAttendance || []);
-      setEvaluations(allEvaluations || []);
-
-      // Active non-archived projects sorted deterministically by numeric creation ID
-      const activeProjects = (courseData?.custom_week_names?.__projects__ || [])
-        .filter((p: any) => !p.is_archived)
-        .sort((a: any, b: any) => (Number(a.id) || 0) - (Number(b.id) || 0));
-      setProjects(activeProjects);
-
-      // Load saved control settings (Supabase __control_settings__ -> localStorage fallback -> project defaults)
-      let savedSettings: Partial<ControlSettingsState> | null =
-        courseData?.custom_week_names?.__control_settings__ || null;
-
-      if (!savedSettings && typeof window !== "undefined") {
-        try {
-          const localRaw = localStorage.getItem(`control_settings_${courseId}`);
-          if (localRaw) savedSettings = JSON.parse(localRaw);
-        } catch {}
-      }
-
-      const defaultWeights: Record<string, number> = {};
-      activeProjects.forEach((p: any) => {
-        const savedW = savedSettings?.projectWeights?.[p.id];
-        defaultWeights[p.id] =
-          savedW !== undefined && savedW !== null ? Number(savedW) : Number(p.max_score) || 0;
-      });
-      setProjectWeights(defaultWeights);
-
-      if (savedSettings) {
-        if (savedSettings.attendancePoints !== undefined)
-          setAttendancePoints(Number(savedSettings.attendancePoints) || 0);
-        if (savedSettings.maxAttendanceScore !== undefined)
-          setMaxAttendanceScore(Number(savedSettings.maxAttendanceScore) || 0);
-        if (savedSettings.mergeAttendance !== undefined)
-          setMergeAttendance(Boolean(savedSettings.mergeAttendance));
-        if (savedSettings.countExcusedAsPresent !== undefined)
-          setCountExcusedAsPresent(Boolean(savedSettings.countExcusedAsPresent));
-        if (savedSettings.roundingMethod) setRoundingMethod(savedSettings.roundingMethod);
-      }
-
-      // Build official weeks list
       if (courseData) {
-        const arabicNumbers = [
-          "الأول",
-          "الثاني",
-          "الثالث",
-          "الرابع",
-          "الخامس",
-          "السادس",
-          "السابع",
-          "الثامن",
-          "التاسع",
-          "العاشر",
-          "الحادي عشر",
-          "الثاني عشر",
-          "الثالث عشر",
-          "الرابع عشر",
-          "الخامس عشر",
-          "السادس عشر",
-          "السابع عشر",
-          "الثامن عشر",
-          "التاسع عشر",
-          "العشرون",
-        ];
-
-        let termStartDateStr: string | null = null;
-        const courseCreatedAt = courseData.created_at
-          ? new Date(courseData.created_at)
-          : new Date();
-
-        if (systemTermsRes) {
-          const t2s = systemTermsRes.term2_start;
-          const t1s = systemTermsRes.term1_start;
-          if (
-            t2s &&
-            (courseCreatedAt >= new Date(t2s + "T00:00:00") ||
-              new Date() >= new Date(t2s + "T00:00:00"))
-          ) {
-            termStartDateStr = t2s;
-          } else if (t1s) {
-            termStartDateStr = t1s;
+        setCourse(courseData);
+        const cloudPkg = courseData.custom_week_names?.__control_dispatch__;
+        if (cloudPkg && Array.isArray(cloudPkg.students)) {
+          setSavedPackage(cloudPkg);
+          if (typeof window !== "undefined") {
+            try {
+              localStorage.setItem(`control_dispatch_${courseId}`, JSON.stringify(cloudPkg));
+            } catch {}
           }
         }
-
-        let startRefDate: Date;
-        if (termStartDateStr) {
-          const [y, m, d] = termStartDateStr.split("-").map(Number);
-          startRefDate = new Date(y, m - 1, d, 0, 0, 0);
-        } else {
-          startRefDate = courseData.created_at ? new Date(courseData.created_at) : new Date();
-        }
-
-        const dayOfWeek = startRefDate.getDay();
-        const daysToSubtract = (dayOfWeek + 1) % 7;
-        const termStart = new Date(startRefDate);
-        termStart.setDate(startRefDate.getDate() - daysToSubtract);
-        termStart.setHours(0, 0, 0, 0);
-
-        const { startOfWeek: currentWeekStart } = getCurrentWeekRange();
-        let maxAttDate = new Date(currentWeekStart);
-
-        (allAttendance || []).forEach((a: any) => {
-          if (a.date) {
-            const [ay, am, ad] = a.date.split("-").map(Number);
-            const d = new Date(ay, am - 1, ad);
-            const dow = d.getDay();
-            const sub = (dow + 1) % 7;
-            const s = new Date(d);
-            s.setDate(d.getDate() - sub);
-            s.setHours(0, 0, 0, 0);
-            if (s > maxAttDate) maxAttDate = s;
-          }
-        });
-
-        const weeksList = [];
-        let current = new Date(termStart);
-        let index = 0;
-        if (current > maxAttDate) current = new Date(maxAttDate);
-
-        const toLocalKey = (dt: Date) =>
-          `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(
-            dt.getDate()
-          ).padStart(2, "0")}`;
-
-        while (current <= maxAttDate) {
-          const key = toLocalKey(current);
-          const end = new Date(current);
-          end.setDate(current.getDate() + 6);
-          end.setHours(23, 59, 59, 999);
-
-          const sDay = current.getDate();
-          const sMonth = current.getMonth() + 1;
-          const eDay = end.getDate();
-          const eMonth = end.getMonth() + 1;
-          const subtitle =
-            sMonth === eMonth
-              ? `من ${sDay} إلى ${eDay} / ${eMonth}`
-              : `من ${sDay}/${sMonth} إلى ${eDay}/${eMonth}`;
-
-          const defaultName = `الأسبوع ${arabicNumbers[index] || index + 1}`;
-          const name = courseData.custom_week_names?.[key] || defaultName;
-
-          weeksList.push({
-            key,
-            name,
-            subtitle,
-            start: new Date(current),
-            end: new Date(end),
-          });
-
-          current.setDate(current.getDate() + 7);
-          index++;
-        }
-
-        setWeeks(weeksList);
       }
-    } catch (err) {
-      console.error("Control Portal load error:", err);
+    } catch (e) {
+      console.error("Failed loading saved control package:", e);
     } finally {
       setLoading(false);
     }
   };
 
-  // Persist locally whenever settings change
-  useEffect(() => {
-    if (!courseId || loading) return;
-    try {
-      const payload: ControlSettingsState = {
-        attendancePoints,
-        maxAttendanceScore,
-        mergeAttendance,
-        countExcusedAsPresent,
-        roundingMethod,
-        projectWeights,
-      };
-      localStorage.setItem(`control_settings_${courseId}`, JSON.stringify(payload));
-    } catch {}
-  }, [
-    courseId,
-    loading,
-    attendancePoints,
-    maxAttendanceScore,
-    mergeAttendance,
-    countExcusedAsPresent,
-    roundingMethod,
-    projectWeights,
-  ]);
+  // Current active sheet
+  const activeSheet = useMemo(() => {
+    if (!workbookData) return null;
+    return workbookData.sheets[selectedSheetIdx] || workbookData.sheets[0] || null;
+  }, [workbookData, selectedSheetIdx]);
 
-  const handleSaveSettingsToCloud = async () => {
-    if (!course) return;
-    setSavingSettings(true);
-    setSaveBanner("");
+  // Columns built dynamically for the active sheet & chosen header row
+  const sheetColumns = useMemo(() => {
+    if (!activeSheet) return [];
+    return buildColumnsForHeaderRow(
+      activeSheet.allRows,
+      activeSheet.rawPreviewRows,
+      headerRowNumber,
+      activeSheet.maxCols
+    );
+  }, [activeSheet, headerRowNumber]);
+
+  // Auto-detect likely target grade column (e.g. "أعمال السنة" / "اعمال السنه") when sheet loads
+  const autoDetectTargetGradeCol = (
+    cols: ReturnType<typeof buildColumnsForHeaderRow>,
+    excludeNameCol: number | null,
+    excludeCodeCol: number | null
+  ): number | null => {
+    for (const c of cols) {
+      if (c.colNumber === excludeNameCol || c.colNumber === excludeCodeCol) continue;
+      if (c.hasFormulas) continue;
+      const norm = c.headerText.replace(/[أإآ]/g, "ا").replace(/ة/g, "ه");
+      if (
+        norm.includes("اعمال السنه") ||
+        norm.includes("اعمال سنه") ||
+        norm.includes("درجه اعمال")
+      ) {
+        return c.colNumber;
+      }
+    }
+    return null;
+  };
+
+  const handleFileUpload = async (file: File) => {
+    setParsingFile(true);
+    setParseError("");
+    setDownloadDoneInfo("");
     try {
-      const payload: ControlSettingsState = {
-        attendancePoints,
-        maxAttendanceScore,
-        mergeAttendance,
-        countExcusedAsPresent,
-        roundingMethod,
-        projectWeights,
-      };
-      const updatedCustom = {
-        ...(course.custom_week_names || {}),
-        __control_settings__: payload,
-      };
-      const { error } = await supabase
-        .from("courses")
-        .update({ custom_week_names: updatedCustom })
-        .eq("id", courseId);
-      if (error) throw error;
-      setCourse({ ...course, custom_week_names: updatedCustom });
-      setSaveBanner("تم حفظ إعدادات وأوزان الكنترول في قاعدة البيانات بنجاح.");
-      setTimeout(() => setSaveBanner(""), 3500);
-    } catch (e: any) {
-      alert("تعذر حفظ الإعدادات سحابياً: " + (e?.message || "خطأ غير معروف"));
+      const parsed = await parseUploadedControlFile(file);
+      const firstSheet = parsed.sheets[0];
+      setWorkbookData(parsed);
+      setSelectedSheetIdx(0);
+      setHeaderRowNumber(firstSheet.suggestedHeaderRow);
+      setNameColNumber(firstSheet.suggestedNameCol);
+      setCodeColNumber(firstSheet.suggestedCodeCol);
+
+      const cols = buildColumnsForHeaderRow(
+        firstSheet.allRows,
+        firstSheet.rawPreviewRows,
+        firstSheet.suggestedHeaderRow,
+        firstSheet.maxCols
+      );
+      const guessedTarget = autoDetectTargetGradeCol(
+        cols,
+        firstSheet.suggestedNameCol,
+        firstSheet.suggestedCodeCol
+      );
+
+      const defaultField = savedPackage?.availableFields?.[0]?.key || "final_total";
+      setMappings([{ id: "map_1", sourceFieldKey: defaultField, targetColNumber: guessedTarget }]);
+    } catch (err: any) {
+      console.error("Control file parse failed:", err);
+      setParseError(
+        err?.message ||
+          "تعذر قراءة ملف الكنترول. يرجى التأكد من أن الملف بصيغة Excel (.xlsx أو .xls) أو CSV سليم."
+      );
     } finally {
-      setSavingSettings(false);
+      setParsingFile(false);
     }
   };
 
-  const availableSections = useMemo(() => {
-    return Array.from(new Set(students.map((s) => getEffectiveSection(s)))).sort((a, b) => {
-      const numA = parseInt(a, 10);
-      const numB = parseInt(b, 10);
-      if (!isNaN(numA) && !isNaN(numB)) return numA - numB;
-      if (!isNaN(numA)) return -1;
-      if (!isNaN(numB)) return 1;
-      return a.localeCompare(b, "ar");
+  const handleSheetChange = (newIdx: number) => {
+    if (!workbookData) return;
+    const targetSheet = workbookData.sheets[newIdx];
+    if (!targetSheet) return;
+    setSelectedSheetIdx(newIdx);
+    setHeaderRowNumber(targetSheet.suggestedHeaderRow);
+    setNameColNumber(targetSheet.suggestedNameCol);
+    setCodeColNumber(targetSheet.suggestedCodeCol);
+
+    const cols = buildColumnsForHeaderRow(
+      targetSheet.allRows,
+      targetSheet.rawPreviewRows,
+      targetSheet.suggestedHeaderRow,
+      targetSheet.maxCols
+    );
+    const guessedTarget = autoDetectTargetGradeCol(
+      cols,
+      targetSheet.suggestedNameCol,
+      targetSheet.suggestedCodeCol
+    );
+    setMappings((prev) =>
+      prev.map((m, idx) => (idx === 0 ? { ...m, targetColNumber: guessedTarget } : { ...m, targetColNumber: null }))
+    );
+  };
+
+  const handleHeaderRowChange = (newHeaderRow: number) => {
+    setHeaderRowNumber(newHeaderRow);
+    if (!activeSheet) return;
+    const cols = buildColumnsForHeaderRow(
+      activeSheet.allRows,
+      activeSheet.rawPreviewRows,
+      newHeaderRow,
+      activeSheet.maxCols
+    );
+    const { nameCol, codeCol } = detectLikelyNameAndCodeColumns(
+      cols,
+      activeSheet.allRows,
+      newHeaderRow
+    );
+    if (nameCol) setNameColNumber(nameCol);
+    setCodeColNumber(codeCol);
+  };
+
+  // Re-run intelligent Arabic name matching whenever sheet, header row, name/code column, or savedPackage changes
+  useEffect(() => {
+    if (!activeSheet || !savedPackage || !nameColNumber) {
+      setMatchedRows([]);
+      return;
+    }
+    const computed = matchControlSheetRows(
+      activeSheet.allRows,
+      headerRowNumber,
+      nameColNumber,
+      codeColNumber,
+      savedPackage.students
+    );
+    setMatchedRows(computed);
+  }, [activeSheet, savedPackage, headerRowNumber, nameColNumber, codeColNumber]);
+
+  const studentMapById = useMemo(() => {
+    const map = new Map<string, DispatchedStudentRecord>();
+    (savedPackage?.students || []).forEach((s) => map.set(s.studentId, s));
+    return map;
+  }, [savedPackage]);
+
+  // Compute live matching statistics
+  const matchStats = useMemo(() => {
+    const studentRows = matchedRows.filter((r) => r.rowKind === "student");
+    const confirmedRows = studentRows.filter(
+      (r) =>
+        r.matchedStudentId &&
+        (r.status === "exact" ||
+          r.status === "exact_code" ||
+          r.status === "exact_lineage" ||
+          r.status === "manual" ||
+          (r.status === "review" && r.reviewConfirmed))
+    );
+    const pendingReviewRows = studentRows.filter(
+      (r) => r.matchedStudentId && r.status === "review" && !r.reviewConfirmed
+    );
+    const unmatchedRows = studentRows.filter((r) => !r.matchedStudentId);
+
+    const linkedIds = new Set<string>();
+    studentRows.forEach((r) => {
+      if (r.matchedStudentId) linkedIds.add(r.matchedStudentId);
     });
-  }, [students, course]);
 
-  // Core Control Computation Engine (100% consistent with Weekly Detailed Attendance & Active Projects)
-  const computedRows = useMemo(() => {
-    return students
-      .filter((s) => selectedSections.includes(getEffectiveSection(s)))
-      .map((s) => {
-        const sec = getEffectiveSection(s);
+    const missingFromControlSheet = (savedPackage?.students || []).filter(
+      (s) => !linkedIds.has(s.studentId)
+    );
 
-        // Count distinct weeks attended vs excused
-        let presentWeeks = 0;
-        let excusedWeeks = 0;
+    return {
+      totalControlStudents: studentRows.length,
+      confirmedCount: confirmedRows.length,
+      pendingReviewCount: pendingReviewRows.length,
+      unmatchedCount: unmatchedRows.length,
+      missingFromControlSheet,
+    };
+  }, [matchedRows, savedPackage]);
 
-        if (weeks.length > 0) {
-          weeks.forEach((w) => {
-            const weekAtts = attendance.filter((a) => {
-              if (String(a.student_id) !== String(s.id)) return false;
-              if (a.date === w.key) return true;
-              if (w.start && w.end && a.date) {
-                const [ay, am, ad] = a.date.split("-").map(Number);
-                const aDate = new Date(ay, am - 1, ad, 12, 0, 0);
-                return aDate >= w.start && aDate <= w.end;
-              }
-              return false;
-            });
-            if (weekAtts.some((a) => a.status === "حاضر")) {
-              presentWeeks++;
-            } else if (weekAtts.some((a) => a.status === "غياب بعذر")) {
-              excusedWeeks++;
-            }
-          });
-        } else {
-          // Fallback if weeks list is empty
-          const uniqueDates = new Set(
-            attendance
-              .filter((a) => String(a.student_id) === String(s.id) && a.status === "حاضر")
-              .map((a) => a.date)
-          );
-          presentWeeks = uniqueDates.size;
-        }
-
-        const countedWeeks = presentWeeks + (countExcusedAsPresent ? excusedWeeks : 0);
-        let rawAttendanceScore = countedWeeks * (Number(attendancePoints) || 0);
-        if (maxAttendanceScore > 0 && rawAttendanceScore > maxAttendanceScore) {
-          rawAttendanceScore = maxAttendanceScore;
-        }
-        const displayAttendanceScore = applyRounding(rawAttendanceScore, roundingMethod);
-
-        let rawProjectsSum = 0;
-        let weightedProjectsSum = 0;
-        let evaluatedProjectsCount = 0;
-        const missingProjectNames: string[] = [];
-        const perProject: Record<
-          string,
-          { hasEval: boolean; raw: number; weighted: number; displayWeighted: number }
-        > = {};
-
-        projects.forEach((p) => {
-          const ev = evaluations.find(
-            (e) =>
-              String(e.student_id) === String(s.id) &&
-              ((e.project_id && String(e.project_id) === String(p.id)) ||
-                (e.project_name &&
-                  p.name &&
-                  String(e.project_name).trim() === String(p.name).trim()))
-          );
-
-          const hasEval = Boolean(ev && ev.score !== null && ev.score !== undefined);
-          const rawScore = hasEval ? Number(ev.score) || 0 : 0;
-          if (hasEval) {
-            evaluatedProjectsCount++;
-          } else {
-            missingProjectNames.push(p.name);
-          }
-
-          const maxScore = Number(p.max_score) || 1;
-          const trueWeight =
-            projectWeights[p.id] !== undefined
-              ? Number(projectWeights[p.id]) || 0
-              : Number(p.max_score) || 0;
-
-          const weighted = maxScore > 0 ? (rawScore / maxScore) * trueWeight : 0;
-          const displayWeighted = applyRounding(weighted, roundingMethod);
-
-          rawProjectsSum += rawScore;
-          weightedProjectsSum += weighted;
-
-          perProject[p.id] = {
-            hasEval,
-            raw: rawScore,
-            weighted,
-            displayWeighted,
+  // Manual Link / Confirm / Unlink handlers
+  const handleManualAssignStudent = (excelRowNum: number, newStudentId: string) => {
+    setMatchedRows((prev) =>
+      prev.map((row) => {
+        // Prevent duplicate assignment: if another row had this student manually/fuzzily, free it
+        if (row.excelRowNumber !== excelRowNum && newStudentId && row.matchedStudentId === newStudentId) {
+          return {
+            ...row,
+            matchedStudentId: null,
+            status: "unmatched",
+            confidence: 0,
+            reviewConfirmed: false,
+            matchReason: "تم نقل الربط لصف آخر يدوياً",
           };
-        });
+        }
+        if (row.excelRowNumber !== excelRowNum) return row;
 
-        const unroundedTotal = mergeAttendance
-          ? rawAttendanceScore + weightedProjectsSum
-          : weightedProjectsSum;
-
-        const finalTotal = applyRounding(unroundedTotal, roundingMethod);
-        const projectsOnlyTotal = applyRounding(weightedProjectsSum, roundingMethod);
-
-        const isDeprived = projects.length > 0 ? evaluatedProjectsCount === 0 : countedWeeks === 0;
-        const isIncomplete =
-          projects.length > 0 &&
-          evaluatedProjectsCount > 0 &&
-          evaluatedProjectsCount < projects.length;
-
-        let statusLabel = "مستوفٍ";
-        if (isDeprived) {
-          statusLabel = projects.length > 0 ? "لم يسلّم أي مشروع" : "غياب كامل";
-        } else if (isIncomplete) {
-          statusLabel = `ناقص (${missingProjectNames.length}) مشروع`;
+        if (!newStudentId) {
+          return {
+            ...row,
+            matchedStudentId: null,
+            status: "unmatched",
+            confidence: 0,
+            reviewConfirmed: false,
+            matchReason: "تم إلغاء الربط يدوياً",
+          };
         }
 
         return {
-          student: s,
-          id: s.id,
-          studentCode: s.student_code ? String(s.student_code) : "—",
-          fullName: s.full_name,
-          section: sec,
-          presentWeeks,
-          excusedWeeks,
-          countedWeeks,
-          rawAttendanceScore,
-          displayAttendanceScore,
-          perProject,
-          rawProjectsSum: Math.round(rawProjectsSum * 100) / 100,
-          projectsOnlyTotal,
-          finalTotal,
-          evaluatedProjectsCount,
-          missingProjectNames,
-          isDeprived,
-          isIncomplete,
-          statusLabel,
+          ...row,
+          matchedStudentId: newStudentId,
+          status: "manual",
+          confidence: 100,
+          reviewConfirmed: true,
+          matchReason: "ربط يدوي معتمد",
         };
-      });
-  }, [
-    students,
-    selectedSections,
-    weeks,
-    attendance,
-    evaluations,
-    projects,
-    attendancePoints,
-    maxAttendanceScore,
-    mergeAttendance,
-    countExcusedAsPresent,
-    projectWeights,
-    roundingMethod,
-    course,
-  ]);
-
-  // Summary Audit Metrics
-  const auditStats = useMemo(() => {
-    const totalProjectsWeight = projects.reduce((acc, p) => {
-      const w =
-        projectWeights[p.id] !== undefined
-          ? Number(projectWeights[p.id]) || 0
-          : Number(p.max_score) || 0;
-      return acc + w;
-    }, 0);
-
-    const maxPossibleAttendance =
-      maxAttendanceScore > 0
-        ? maxAttendanceScore
-        : weeks.length * (Number(attendancePoints) || 0);
-
-    const maxTotalCoursework = mergeAttendance
-      ? Math.round((totalProjectsWeight + maxPossibleAttendance) * 100) / 100
-      : Math.round(totalProjectsWeight * 100) / 100;
-
-    const totalStudents = computedRows.length;
-    const deprivedCount = computedRows.filter((r) => r.isDeprived).length;
-    const incompleteCount = computedRows.filter((r) => r.isIncomplete).length;
-    const completeCount = totalStudents - deprivedCount - incompleteCount;
-
-    const avgScore =
-      totalStudents > 0
-        ? Math.round(
-            (computedRows.reduce((acc, r) => acc + r.finalTotal, 0) / totalStudents) * 10
-          ) / 10
-        : 0;
-
-    return {
-      totalStudents,
-      totalProjectsWeight: Math.round(totalProjectsWeight * 100) / 100,
-      maxPossibleAttendance: Math.round(maxPossibleAttendance * 100) / 100,
-      maxTotalCoursework,
-      deprivedCount,
-      incompleteCount,
-      completeCount,
-      avgScore,
-    };
-  }, [computedRows, projects, projectWeights, maxAttendanceScore, weeks.length, attendancePoints, mergeAttendance]);
-
-  // Filtered rows for live ledger
-  const ledgerRows = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return computedRows.filter((r) => {
-      if (statusFilter === "complete" && (r.isDeprived || r.isIncomplete)) return false;
-      if (statusFilter === "incomplete" && !r.isIncomplete) return false;
-      if (statusFilter === "deprived" && !r.isDeprived) return false;
-      if (q) {
-        const matchName = r.fullName.toLowerCase().includes(q);
-        const matchCode = r.studentCode.toLowerCase().includes(q);
-        if (!matchName && !matchCode) return false;
-      }
-      return true;
-    });
-  }, [computedRows, searchQuery, statusFilter]);
-
-  // ============================================================================
-  // Report Builders (Generate Unified Structured Data for Excel + HTML for Word/PDF)
-  // ============================================================================
-  const buildReportPayload = async (
-    reportType: "detailed_control" | "official_summary" | "raw_scores" | "deprived_incomplete"
-  ) => {
-    const termInfo = await getTermAndWeekInfo();
-    const secLabel =
-      selectedSections.length === availableSections.length
-        ? "جميع السكاشن"
-        : `السكاشن: ${selectedSections.join(" ، ")}`;
-
-    const columns: ExcelColumnSpec[] = [];
-    const rows: Record<string, any>[] = [];
-    const cellStyles: Record<number, Record<string, ExcelCellStyleHint>> = {};
-    let title = "";
-    let subtitle = "";
-    let filename = "";
-    let orientation: "portrait" | "landscape" = "landscape";
-
-    if (reportType === "detailed_control") {
-      title = "كشف رصد أعمال السنة النهائي التفصيلي (الكنترول)";
-      subtitle = `${secLabel} | الدرجة العظمى: ${auditStats.maxTotalCoursework} درجة ${
-        termInfo ? "| " + termInfo : ""
-      }`;
-      filename = `${course?.name || "مقرر"}_كنترول_تفصيلي`;
-      orientation = "landscape";
-
-      columns.push(
-        { header: "م", key: "idx", width: 6, align: "center" },
-        { header: "كود الطالب", key: "code", width: 14, align: "center", isCode: true },
-        { header: "اسم الطالب", key: "full_name", width: 30, align: "right" },
-        { header: "السكشن", key: "section", width: 10, align: "center" },
-        {
-          header: "أسابيع الحضور",
-          subHeader: `(من ${weeks.length})`,
-          key: "att_weeks",
-          width: 13,
-          align: "center",
-        },
-        {
-          header: "درجة الحضور",
-          subHeader: `(من ${auditStats.maxPossibleAttendance})`,
-          key: "att_score",
-          width: 13,
-          align: "center",
-        }
-      );
-
-      projects.forEach((p) => {
-        const w =
-          projectWeights[p.id] !== undefined ? projectWeights[p.id] : Number(p.max_score) || 0;
-        columns.push({
-          header: p.name,
-          subHeader: `(من ${w})`,
-          key: `proj_${p.id}`,
-          width: 15,
-          align: "center",
-        });
-      });
-
-      columns.push({
-        header: mergeAttendance ? "المجموع النهائي لأعمال السنة" : "مجموع المشاريع النهائي",
-        subHeader: `(من ${auditStats.maxTotalCoursework})`,
-        key: "final_total",
-        width: 18,
-        align: "center",
-        isTotal: true,
-      });
-
-      computedRows.forEach((r, i) => {
-        const rowObj: Record<string, any> = {
-          idx: i + 1,
-          code: r.studentCode,
-          full_name: r.fullName,
-          section: r.section,
-          att_weeks: r.countedWeeks,
-          att_score: r.displayAttendanceScore,
-          final_total: r.finalTotal,
-        };
-        projects.forEach((p) => {
-          const cellInfo = r.perProject[p.id];
-          rowObj[`proj_${p.id}`] = cellInfo ? cellInfo.displayWeighted : 0;
-          if (!cellInfo?.hasEval) {
-            cellStyles[i] = cellStyles[i] || {};
-            cellStyles[i][`proj_${p.id}`] = { bgHex: "FFF1F2", fgHex: "9F1239" };
-          }
-        });
-        if (r.isDeprived) {
-          cellStyles[i] = cellStyles[i] || {};
-          cellStyles[i].final_total = { bgHex: "FEE2E2", fgHex: "991B1B", bold: true };
-        }
-        rows.push(rowObj);
-      });
-    } else if (reportType === "official_summary") {
-      title = "كشف تسليم الكنترول الرسمي المختصر (أعمال السنة)";
-      subtitle = `${secLabel} | الدرجة النهائية من (${auditStats.maxTotalCoursework}) ${
-        termInfo ? "| " + termInfo : ""
-      }`;
-      filename = `${course?.name || "مقرر"}_تسليم_الكنترول_الرسمي`;
-      orientation = "portrait";
-
-      columns.push(
-        { header: "م", key: "idx", width: 7, align: "center" },
-        { header: "كود الطالب", key: "code", width: 15, align: "center", isCode: true },
-        { header: "اسم الطالب", key: "full_name", width: 34, align: "right" },
-        { header: "السكشن", key: "section", width: 11, align: "center" },
-        {
-          header: "درجة أعمال السنة النهائية",
-          subHeader: `(من ${auditStats.maxTotalCoursework})`,
-          key: "final_total",
-          width: 20,
-          align: "center",
-          isTotal: true,
-        },
-        { header: "ملاحظات الكنترول", key: "notes", width: 22, align: "center" }
-      );
-
-      computedRows.forEach((r, i) => {
-        rows.push({
-          idx: i + 1,
-          code: r.studentCode,
-          full_name: r.fullName,
-          section: r.section,
-          final_total: r.finalTotal,
-          notes: r.isDeprived ? r.statusLabel : "",
-        });
-        if (r.isDeprived) {
-          cellStyles[i] = {
-            final_total: { bgHex: "FEE2E2", fgHex: "991B1B", bold: true },
-            notes: { bgHex: "FEE2E2", fgHex: "991B1B", bold: true },
-          };
-        }
-      });
-    } else if (reportType === "raw_scores") {
-      title = "كشف الدرجات الخام (قبل التحجيم والمعادلة)";
-      subtitle = `${secLabel} | إجمالي الأسابيع: ${weeks.length} ${termInfo ? "| " + termInfo : ""}`;
-      filename = `${course?.name || "مقرر"}_الدرجات_الخام`;
-      orientation = "landscape";
-
-      columns.push(
-        { header: "م", key: "idx", width: 6, align: "center" },
-        { header: "كود الطالب", key: "code", width: 14, align: "center", isCode: true },
-        { header: "اسم الطالب", key: "full_name", width: 30, align: "right" },
-        { header: "السكشن", key: "section", width: 10, align: "center" },
-        { header: "مرات الحضور", key: "present", width: 12, align: "center" },
-        { header: "أعذار مسجلة", key: "excused", width: 12, align: "center" }
-      );
-
-      projects.forEach((p) => {
-        columns.push({
-          header: p.name,
-          subHeader: `(خام من ${p.max_score})`,
-          key: `raw_${p.id}`,
-          width: 15,
-          align: "center",
-        });
-      });
-
-      columns.push({
-        header: "إجمالي المشاريع الخام",
-        key: "raw_sum",
-        width: 18,
-        align: "center",
-        isTotal: true,
-      });
-
-      computedRows.forEach((r, i) => {
-        const rowObj: Record<string, any> = {
-          idx: i + 1,
-          code: r.studentCode,
-          full_name: r.fullName,
-          section: r.section,
-          present: r.presentWeeks,
-          excused: r.excusedWeeks,
-          raw_sum: r.rawProjectsSum,
-        };
-        projects.forEach((p) => {
-          const info = r.perProject[p.id];
-          rowObj[`raw_${p.id}`] = info?.hasEval ? info.raw : "لم يقيم";
-          if (!info?.hasEval) {
-            cellStyles[i] = cellStyles[i] || {};
-            cellStyles[i][`raw_${p.id}`] = { bgHex: "FFF1F2", fgHex: "9F1239" };
-          }
-        });
-        rows.push(rowObj);
-      });
-    } else {
-      title = "كشف مراجعة الطلاب المحرومين وغير المستوفين للتقييمات";
-      subtitle = `${secLabel} | طلاب بحاجة لمراجعة قبل إغلاق الكنترول ${
-        termInfo ? "| " + termInfo : ""
-      }`;
-      filename = `${course?.name || "مقرر"}_مراجعة_المحرومين_والناقصين`;
-      orientation = "portrait";
-
-      columns.push(
-        { header: "م", key: "idx", width: 7, align: "center" },
-        { header: "كود الطالب", key: "code", width: 14, align: "center", isCode: true },
-        { header: "اسم الطالب", key: "full_name", width: 30, align: "right" },
-        { header: "السكشن", key: "section", width: 10, align: "center" },
-        { header: "الحضور", key: "att", width: 12, align: "center" },
-        { header: "الحالة", key: "status", width: 18, align: "center" },
-        { header: "المشاريع غير المقيمة", key: "missing_list", width: 32, align: "right" }
-      );
-
-      const target = computedRows.filter((r) => r.isDeprived || r.isIncomplete);
-      target.forEach((r, i) => {
-        rows.push({
-          idx: i + 1,
-          code: r.studentCode,
-          full_name: r.fullName,
-          section: r.section,
-          att: `${r.presentWeeks}/${weeks.length}`,
-          status: r.isDeprived ? "محروم (0 مشاريع)" : "ناقص تقييمات",
-          missing_list:
-            r.missingProjectNames.length > 0 ? r.missingProjectNames.join(" ، ") : "—",
-        });
-        cellStyles[i] = {
-          status: r.isDeprived
-            ? { bgHex: "FEE2E2", fgHex: "991B1B", bold: true }
-            : { bgHex: "FEF3C7", fgHex: "92400E", bold: true },
-        };
-      });
-    }
-
-    // Also build crisp HTML table for Word (.doc) and PDF / Print
-    const theadHtml = `
-      <thead>
-        <tr>
-          ${columns
-            .map(
-              (c) => `
-            <th style="padding: 5px 4px; font-size: 10.5px; text-align: ${
-              c.align || "center"
-            }; background-color: ${c.isTotal ? "#cbd5e1" : "#e2e8f0"};">
-              <div>${c.header}</div>
-              ${
-                c.subHeader
-                  ? `<div style="font-size: 9px; font-weight: normal; color: #334155; margin-top: 1px;">${c.subHeader}</div>`
-                  : ""
-              }
-            </th>`
-            )
-            .join("")}
-        </tr>
-      </thead>
-    `;
-
-    const tbodyHtml =
-      rows.length === 0
-        ? `<tr><td colspan="${columns.length}" style="padding: 16px; text-align: center;">لا توجد حالات مسجلة في هذا الكشف</td></tr>`
-        : rows
-            .map((row, rIdx) => {
-              const cells = columns
-                .map((c) => {
-                  const hint = cellStyles[rIdx]?.[c.key];
-                  const bg = hint?.bgHex
-                    ? `#${hint.bgHex}`
-                    : c.isTotal
-                    ? "#f1f5f9"
-                    : "#ffffff";
-                  const fg = hint?.fgHex ? `#${hint.fgHex}` : "#000000";
-                  const fw = c.isTotal || hint?.bold || c.key === "full_name" ? "bold" : "normal";
-                  return `<td style="padding: 4.5px 5px; font-size: 10.5px; text-align: ${
-                    c.align || "center"
-                  }; background-color: ${bg}; color: ${fg}; font-weight: ${fw};">${
-                    row[c.key] ?? ""
-                  }</td>`;
-                })
-                .join("");
-              return `<tr>${cells}</tr>`;
-            })
-            .join("");
-
-    const tableHtml = `
-      <table style="width: 100%; border-collapse: collapse;">
-        ${theadHtml}
-        <tbody>${tbodyHtml}</tbody>
-      </table>
-    `;
-
-    return {
-      title,
-      subtitle,
-      filename,
-      orientation,
-      columns,
-      rows,
-      cellStyles,
-      tableHtml,
-    };
+      })
+    );
   };
 
-  const handleExportAction = async (
-    reportType: "detailed_control" | "official_summary" | "raw_scores" | "deprived_incomplete",
-    format: "word" | "excel" | "pdf_modal"
-  ) => {
-    if (selectedSections.length === 0) {
-      alert("يرجى اختيار سكشن واحد على الأقل من إعدادات السكاشن.");
+  const handleConfirmSingleReview = (excelRowNum: number) => {
+    setMatchedRows((prev) =>
+      prev.map((r) =>
+        r.excelRowNumber === excelRowNum
+          ? { ...r, reviewConfirmed: true, matchReason: "تم تأكيد المطابقة" }
+          : r
+      )
+    );
+  };
+
+  const handleConfirmAllReviews = () => {
+    setMatchedRows((prev) =>
+      prev.map((r) =>
+        r.rowKind === "student" && r.status === "review" && r.matchedStudentId
+          ? { ...r, reviewConfirmed: true, matchReason: "تم تأكيد المطابقة" }
+          : r
+      )
+    );
+  };
+
+  const handleOverrideScore = (excelRowNum: number, fieldKey: string, valStr: string) => {
+    const parsed = valStr.trim() === "" ? undefined : Number(valStr);
+    setMatchedRows((prev) =>
+      prev.map((r) => {
+        if (r.excelRowNumber !== excelRowNum) return r;
+        const nextOverrides = { ...(r.manualScoreOverrides || {}) };
+        if (parsed === undefined || Number.isNaN(parsed)) {
+          delete nextOverrides[fieldKey];
+        } else {
+          nextOverrides[fieldKey] = parsed;
+        }
+        return { ...r, manualScoreOverrides: nextOverrides };
+      })
+    );
+  };
+
+  // Filtered table rows for review
+  const displayedMatchedRows = useMemo(() => {
+    const q = matchSearch.trim().toLowerCase();
+    return matchedRows
+      .filter((r) => r.rowKind === "student")
+      .filter((r) => {
+        const isConfirmed =
+          Boolean(r.matchedStudentId) &&
+          (r.status !== "review" || r.reviewConfirmed);
+        const isPending = Boolean(r.matchedStudentId) && r.status === "review" && !r.reviewConfirmed;
+        const isUnmatched = !r.matchedStudentId;
+
+        if (matchFilter === "confirmed" && !isConfirmed) return false;
+        if (matchFilter === "needs_review" && !isPending) return false;
+        if (matchFilter === "unmatched" && !isUnmatched) return false;
+
+        if (q) {
+          const matchedStu = r.matchedStudentId ? studentMapById.get(r.matchedStudentId) : null;
+          const hay = `${r.controlNameRaw} ${r.controlCodeRaw} ${matchedStu?.fullName || ""} ${
+            matchedStu?.studentCode || ""
+          }`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+  }, [matchedRows, matchFilter, matchSearch, studentMapById]);
+
+  // Execute injection into original Control Excel file
+  const handleDownloadInjectedControlSheet = async () => {
+    if (!workbookData || !savedPackage) return;
+
+    const validMappings = mappings.filter((m) => m.sourceFieldKey && m.targetColNumber);
+    if (validMappings.length === 0) {
+      alert("يرجى اختيار العمود المستهدف في ملف الكنترول الأصلي (الخطوة 3) لإنزال الدرجات فيه.");
       return;
     }
-    const key = `${reportType}_${format}`;
-    setBusyExportKey(key);
-    try {
-      const payload = await buildReportPayload(reportType);
-      if (format === "excel") {
-        await downloadStructuredExcel({
-          filename: payload.filename,
-          courseName: course?.name || "",
-          academicYear: course?.academic_year || "",
-          title: payload.title,
-          subtitle: payload.subtitle,
-          instructorName,
-          orientation: payload.orientation,
-          columns: payload.columns,
-          rows: payload.rows,
-          cellStyles: payload.cellStyles,
-        });
-      } else if (format === "word") {
-        downloadWordFromHtml(
-          payload.filename,
-          course?.name || "",
-          payload.title,
-          payload.subtitle,
-          payload.tableHtml,
-          instructorName,
-          payload.orientation,
-          false
-        );
-      } else {
-        await downloadPdf(
-          `${payload.filename}.pdf`,
-          course?.name || "",
-          payload.title,
-          payload.subtitle,
-          payload.tableHtml,
-          instructorName,
-          payload.orientation,
-          false
-        );
+
+    // Check if target column is accidentally the same as the student name column!
+    if (validMappings.some((m) => m.targetColNumber === nameColNumber)) {
+      alert("تنبيه أمان: لا يمكن إنزال الدرجات فوق عمود (اسم الطالب)! يرجى اختيار عمود الدرجة الصحيح.");
+      return;
+    }
+
+    // Check if any selected target column contains formulas and confirm with user
+    const formulaCols = validMappings
+      .map((m) => sheetColumns.find((c) => c.colNumber === m.targetColNumber))
+      .filter((c) => c?.hasFormulas);
+
+    if (formulaCols.length > 0) {
+      const names = formulaCols.map((c) => `${c!.colLetter} (${c!.headerText})`).join(" ، ");
+      const proceed = window.confirm(
+        `تنبيه هام:\nالعمود المختار [${names}] يحتوي على معادلات حسابية (${formulaCols[0]?.formulaExample}) في ملف الكنترول الأصلي.\nهل أنت متأكد أنك تريد الكتابة في هذا العمود؟`
+      );
+      if (!proceed) return;
+    }
+
+    // Check if there are unconfirmed fuzzy suggestions
+    let includeUnconfirmed = false;
+    if (matchStats.pendingReviewCount > 0) {
+      const confirmPending = window.confirm(
+        `يوجد (${matchStats.pendingReviewCount}) طالب في قائمة "تشابه إملائي يحتاج تأكيد".\nاضغط (موافق / OK) لاعتمادهم وإنزال درجاتهم، أو اضغط (إلغاء / Cancel) لمراجعتهم يدوياً أولاً.`
+      );
+      if (!confirmPending) {
+        setMatchFilter("needs_review");
+        return;
       }
-    } catch (e: any) {
-      console.error("Control export error:", e);
-      alert("حدث خطأ أثناء تصدير الكشف: " + (e?.message || ""));
+      includeUnconfirmed = true;
+      handleConfirmAllReviews();
+    }
+
+    setDownloadingControl(true);
+    setDownloadDoneInfo("");
+    try {
+      const res = await injectGradesAndDownloadWorkbook({
+        originalBuffer: workbookData.originalBuffer,
+        originalFileName: workbookData.fileName,
+        sheetIndex: selectedSheetIdx,
+        matchedRows,
+        dispatchedStudents: savedPackage.students,
+        mappings: validMappings,
+        includeUnconfirmedReviews: includeUnconfirmed,
+        unmatchedPolicy,
+      });
+
+      setDownloadDoneInfo(
+        `تم رصد وتنزيل الملف (${res.outputFileName}) بنجاح — تم إنزال الدرجات لعدد (${res.writtenRowsCount}) طالب بنفس تنسيقات ومعادلات ملف الكنترول الأصلي.`
+      );
+    } catch (err: any) {
+      console.error("Failed injecting grades:", err);
+      alert("حدث خطأ أثناء كتابة ملف الكنترول: " + (err?.message || ""));
     } finally {
-      setBusyExportKey(null);
+      setDownloadingControl(false);
     }
   };
 
-  if (loading && !course) {
+  // Export Backup / Audit Sheet of Saved Package or Matching Audit (Word / Excel)
+  const handleExportSavedBackup = async (format: "excel" | "word") => {
+    if (!savedPackage) return;
+    const cols: ExcelColumnSpec[] = [
+      { header: "م", key: "idx", width: 6, align: "center" },
+      { header: "كود الطالب", key: "code", width: 14, align: "center", isCode: true },
+      { header: "اسم الطالب", key: "full_name", width: 32, align: "right" },
+      { header: "السكشن", key: "section", width: 10, align: "center" },
+      ...savedPackage.availableFields.map((f) => ({
+        header: f.shortLabel,
+        subHeader: `(من ${f.maxScore})`,
+        key: f.key,
+        width: 15,
+        align: "center" as const,
+        isTotal: f.key === "final_total",
+      })),
+    ];
+
+    const rows = savedPackage.students.map((s, i) => {
+      const r: Record<string, any> = {
+        idx: i + 1,
+        code: s.studentCode || "—",
+        full_name: s.fullName,
+        section: s.section,
+      };
+      savedPackage.availableFields.forEach((f) => {
+        r[f.key] = s.scores[f.key] ?? 0;
+      });
+      return r;
+    });
+
+    const title = "نسخة ملف الدرجات المحفوظ ببوابة الكنترول";
+    const subtitle = `تاريخ الحفظ: ${new Date(savedPackage.sentAt).toLocaleString("ar-EG")} | عدد الطلاب: ${savedPackage.students.length}`;
+    const filename = `${savedPackage.courseName || "مقرر"}_ملف_درجات_الكنترول_المحفوظ`;
+
+    if (format === "excel") {
+      await downloadStructuredExcel({
+        filename,
+        courseName: savedPackage.courseName,
+        academicYear: savedPackage.academicYear,
+        title,
+        subtitle,
+        instructorName: savedPackage.sentBy,
+        orientation: "landscape",
+        columns: cols,
+        rows,
+      });
+    } else {
+      const thead = `<thead><tr>${cols
+        .map((c) => `<th>${c.header}${c.subHeader ? `<br/><small>${c.subHeader}</small>` : ""}</th>`)
+        .join("")}</tr></thead>`;
+      const tbody = `<tbody>${rows
+        .map(
+          (r) =>
+            `<tr>${cols
+              .map(
+                (c) =>
+                  `<td style="text-align:${c.align || "center"};${
+                    c.isTotal ? "font-weight:bold;background:#f1f5f9;" : ""
+                  }">${r[c.key] ?? ""}</td>`
+              )
+              .join("")}</tr>`
+        )
+        .join("")}</tbody>`;
+      downloadWordFromHtml(
+        filename,
+        savedPackage.courseName,
+        title,
+        subtitle,
+        `<table>${thead}${tbody}</table>`,
+        savedPackage.sentBy,
+        "landscape"
+      );
+    }
+  };
+
+  const handleExportMatchingAuditReport = async (format: "excel" | "word") => {
+    if (!savedPackage || matchedRows.length === 0) return;
+    const primaryMapping = mappings[0];
+    const primaryField =
+      savedPackage.availableFields.find((f) => f.key === primaryMapping?.sourceFieldKey) ||
+      savedPackage.availableFields[0];
+
+    const cols: ExcelColumnSpec[] = [
+      { header: "صف الإكسيل", key: "excel_row", width: 10, align: "center" },
+      { header: "الاسم في ملف الكنترول الأصلي", key: "control_name", width: 32, align: "right" },
+      { header: "الاسم المطابق بالمنظومة", key: "sys_name", width: 32, align: "right" },
+      { header: "الكود", key: "sys_code", width: 13, align: "center", isCode: true },
+      { header: "حالة المطابقة", key: "status", width: 20, align: "center" },
+      {
+        header: primaryField?.shortLabel || "الدرجة المرصودة",
+        key: "score",
+        width: 15,
+        align: "center",
+        isTotal: true,
+      },
+    ];
+
+    const rows: Record<string, any>[] = matchedRows
+      .filter((r) => r.rowKind === "student")
+      .map((r) => {
+        const stu = r.matchedStudentId ? studentMapById.get(r.matchedStudentId) : null;
+        const fieldKey = primaryField?.key || "final_total";
+        const scoreVal = stu
+          ? r.manualScoreOverrides?.[fieldKey] ?? stu.scores[fieldKey] ?? ""
+          : "—";
+        return {
+          excel_row: r.excelRowNumber,
+          control_name: r.controlNameRaw,
+          sys_name: stu ? stu.fullName : "غير مطابق",
+          sys_code: stu?.studentCode || "—",
+          status: r.matchReason,
+          score: scoreVal,
+        };
+      });
+
+    const title = "تقرير مراجعة مطابقة ورصد ملف الكنترول";
+    const subtitle = `الملف الأصلي: ${workbookData?.fileName || ""} | مطابق: ${matchStats.confirmedCount} من ${matchStats.totalControlStudents}`;
+    const filename = `${savedPackage.courseName || "مقرر"}_تقرير_مطابقة_الكنترول`;
+
+    if (format === "excel") {
+      await downloadStructuredExcel({
+        filename,
+        courseName: savedPackage.courseName,
+        academicYear: savedPackage.academicYear,
+        title,
+        subtitle,
+        instructorName: savedPackage.sentBy,
+        orientation: "landscape",
+        columns: cols,
+        rows,
+      });
+    } else {
+      const thead = `<thead><tr>${cols.map((c) => `<th>${c.header}</th>`).join("")}</tr></thead>`;
+      const tbody = `<tbody>${rows
+        .map(
+          (r) =>
+            `<tr>${cols
+              .map((c) => `<td style="text-align:${c.align || "center"};">${r[c.key] ?? ""}</td>`)
+              .join("")}</tr>`
+        )
+        .join("")}</tbody>`;
+      downloadWordFromHtml(
+        filename,
+        savedPackage.courseName,
+        title,
+        subtitle,
+        `<table>${thead}${tbody}</table>`,
+        savedPackage.sentBy,
+        "landscape"
+      );
+    }
+  };
+
+  if (loading && !savedPackage && !course) {
     return (
       <div
         style={{
@@ -1019,49 +643,19 @@ export default function ControlPage({ params }: { params: Promise<{ id: string }
       >
         <div className="loader-circle" />
         <div style={{ color: "var(--text-secondary)", fontSize: "13px", marginTop: "12px" }}>
-          جاري تجهيز بوابة الكنترول ومراجعة الدرجات...
+          جاري فتح بوابة الكنترول...
         </div>
       </div>
     );
   }
 
-  const reportCards: {
-    id: "detailed_control" | "official_summary" | "raw_scores" | "deprived_incomplete";
-    title: string;
-    badge: string;
-    desc: string;
-  }[] = [
-    {
-      id: "detailed_control",
-      title: "كشف رصد أعمال السنة النهائي التفصيلي (الكنترول الشامل)",
-      badge: "A4 بالعرض — شامل",
-      desc: "يتضمن كود الطالب، السكشن، أسابيع ودرجة الحضور، درجات جميع المشاريع بعد المعادلة والتحجيم، والمجموع النهائي المعتمد لأعمال السنة.",
-    },
-    {
-      id: "official_summary",
-      title: "كشف تسليم الكنترول الرسمي المختصر (النهائي فقط)",
-      badge: "A4 طولي — رسمي للكنترول",
-      desc: "الكشف الرسمي النهائي الجاهز للتسليم للجنة الكنترول (م، كود الطالب، اسم الطالب، السكشن، درجة أعمال السنة النهائية، ملاحظات).",
-    },
-    {
-      id: "raw_scores",
-      title: "كشف الدرجات الخام (قبل التحجيم والمعادلة)",
-      badge: "A4 بالعرض — أرشيف",
-      desc: "يعرض مرات الحضور الفعلي والأعذار والدرجات الخام المرصودة لكل مشروع كما هي قبل تطبيق أوزان التحجيم أو التقريب.",
-    },
-    {
-      id: "deprived_incomplete",
-      title: "كشف مراجعة الطلاب المحرومين والناقصين في التقييمات",
-      badge: `${auditStats.deprivedCount + auditStats.incompleteCount} حالة للمراجعة`,
-      desc: "قائمة فورية بالطلاب الذين لم يُقيّموا في أي مشروع نهائياً أو لديهم مشاريع ناقصة مع ذكر اسم كل مشروع ناقص أمام الطالب.",
-    },
-  ];
+  const primaryFieldKey = mappings[0]?.sourceFieldKey || "final_total";
 
   return (
     <div
       style={{
         padding: 0,
-        maxWidth: "1040px",
+        maxWidth: "1020px",
         margin: "0 auto",
         minHeight: "100vh",
         display: "flex",
@@ -1071,7 +665,7 @@ export default function ControlPage({ params }: { params: Promise<{ id: string }
         color: "var(--text)",
       }}
     >
-      {/* Top Bar */}
+      {/* Header */}
       <div
         style={{
           display: "flex",
@@ -1120,17 +714,17 @@ export default function ControlPage({ params }: { params: Promise<{ id: string }
                 alignItems: "center",
                 justifyContent: "center",
                 color: "var(--error-ink)",
-                flexShrink: 0,
               }}
             >
               <Shield size={18} strokeWidth={1.5} />
             </div>
             <div>
-              <h1 style={{ margin: 0, fontSize: "16px", fontWeight: 600, color: "var(--text)" }}>
-                بوابة الكنترول ورصد أعمال السنة
+              <h1 style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}>
+                بوابة الكنترول — الرصد الآلي في شيت الكنترول الأصلي
               </h1>
               <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                {course?.name} — الفرقة: {course?.academic_year}
+                {course?.name || savedPackage?.courseName || ""} — الفرقة:{" "}
+                {course?.academic_year || savedPackage?.academicYear || ""}
               </div>
             </div>
           </div>
@@ -1138,724 +732,318 @@ export default function ControlPage({ params }: { params: Promise<{ id: string }
 
         <button
           type="button"
-          onClick={handleSaveSettingsToCloud}
-          disabled={savingSettings}
+          onClick={() => router.push(`/course/${courseId}/reports`)}
           style={{
-            background: "var(--primary)",
-            color: "#ffffff",
-            border: "1px solid var(--primary)",
-            padding: "8px 14px",
+            background: "var(--bg-deep)",
+            color: "var(--accent-ink)",
+            border: "1px solid var(--border-light)",
+            padding: "7px 12px",
             borderRadius: "8px",
             fontSize: "12.5px",
             fontWeight: 600,
-            cursor: savingSettings ? "not-allowed" : "pointer",
+            cursor: "pointer",
             display: "inline-flex",
             alignItems: "center",
             gap: "6px",
             margin: 0,
           }}
         >
-          <Save size={14} strokeWidth={1.5} />
-          <span>{savingSettings ? "جاري الحفظ..." : "حفظ أوزان الكنترول"}</span>
+          <span>بوابة التقارير وتعديل الأوزان</span>
+          <ArrowLeft size={14} strokeWidth={1.5} />
         </button>
       </div>
 
-      {/* Save Toast Banner */}
-      {saveBanner && (
-        <div
-          style={{
-            margin: "12px 20px 0 20px",
-            padding: "10px 14px",
-            borderRadius: "8px",
-            background: "rgba(16, 185, 129, 0.12)",
-            border: "1px solid rgba(16, 185, 129, 0.3)",
-            color: "var(--success-ink)",
-            fontSize: "13px",
-            display: "flex",
-            alignItems: "center",
-            gap: "8px",
-          }}
-        >
-          <CheckCircle2 size={16} strokeWidth={1.5} />
-          <span>{saveBanner}</span>
-        </div>
-      )}
-
-      {/* Main Content */}
-      <div style={{ padding: "18px 20px 32px 20px", flexGrow: 1 }}>
-        {/* End-of-Term Audit Summary Strip */}
-        <div
-          className="tabular-nums"
-          style={{
-            display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(195px, 1fr))",
-            gap: "12px",
-            marginBottom: "18px",
-          }}
-        >
+      {/* Main Workspace */}
+      <div
+        style={{
+          padding: "20px 20px 40px 20px",
+          display: "flex",
+          flexDirection: "column",
+          gap: "16px",
+          flexGrow: 1,
+        }}
+      >
+        {/* ================================================================
+            STEP 1: SAVED GRADES FILE (SENT FROM REPORTS PORTAL)
+           ================================================================ */}
+        {!savedPackage ? (
           <div
             style={{
               background: "var(--surface)",
               border: "1px solid var(--border)",
-              borderRadius: "12px",
-              padding: "14px 16px",
+              borderRadius: "14px",
+              padding: "36px 24px",
+              textAlign: "center",
             }}
           >
             <div
               style={{
-                display: "flex",
-                justifyContent: "space-between",
+                width: "56px",
+                height: "56px",
+                borderRadius: "14px",
+                background: "rgba(245, 158, 11, 0.12)",
+                border: "1px solid rgba(245, 158, 11, 0.3)",
+                color: "var(--warning-ink)",
+                display: "inline-flex",
                 alignItems: "center",
-                color: "var(--text-muted)",
-                fontSize: "12px",
-                marginBottom: "6px",
+                justifyContent: "center",
+                marginBottom: "14px",
               }}
             >
-              <span>إجمالي طلاب الكشف</span>
-              <Users size={15} strokeWidth={1.5} color="var(--accent-ink)" />
+              <AlertCircle size={28} strokeWidth={1.5} />
             </div>
-            <div style={{ fontSize: "22px", fontWeight: 700, color: "var(--text)" }}>
-              {auditStats.totalStudents}
-              <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-muted)", marginRight: "6px" }}>
-                طالب ({selectedSections.length} سكاشن)
-              </span>
-            </div>
-          </div>
-
-          <div
-            style={{
-              background: "var(--surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "12px",
-              padding: "14px 16px",
-            }}
-          >
-            <div
+            <h2 style={{ margin: "0 0 8px 0", fontSize: "17px", fontWeight: 600 }}>
+              لا يوجد ملف درجات مرسل لبوابة الكنترول حتى الآن
+            </h2>
+            <p
               style={{
-                display: "flex",
-                justifyContent: "space-between",
+                margin: "0 auto 20px auto",
+                maxWidth: "520px",
+                fontSize: "13.5px",
+                color: "var(--text-secondary)",
+                lineHeight: 1.65,
+              }}
+            >
+              يرجى الدخول أولاً إلى <strong>بوابة التقارير &larr; تبويب التجميع وأوزان أعمال السنة</strong>، ضبط أوزان المشاريع والحضور، ثم الضغط على زر <strong>«إرسال إلى بوابة الكنترول»</strong> ليُحفظ ملف الدرجات هنا استعداداً لإنزاله في ملف الكنترول الأصلي.
+            </p>
+            <button
+              type="button"
+              onClick={() => router.push(`/course/${courseId}/reports`)}
+              style={{
+                background: "var(--primary)",
+                color: "#ffffff",
+                border: "1px solid var(--primary)",
+                padding: "12px 22px",
+                borderRadius: "10px",
+                fontSize: "14px",
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "inline-flex",
                 alignItems: "center",
-                color: "var(--text-muted)",
-                fontSize: "12px",
-                marginBottom: "6px",
+                gap: "8px",
+                margin: 0,
               }}
             >
-              <span>الدرجة العظمى لأعمال السنة</span>
-              <Shield size={15} strokeWidth={1.5} color="var(--primary)" />
-            </div>
-            <div style={{ fontSize: "22px", fontWeight: 700, color: "var(--accent-ink)" }}>
-              {auditStats.maxTotalCoursework}
-              <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-muted)", marginRight: "6px" }}>
-                درجة (متوسط: {auditStats.avgScore})
-              </span>
-            </div>
+              <span>الذهاب إلى بوابة التقارير وإرسال الدرجات</span>
+              <ArrowLeft size={16} strokeWidth={1.6} />
+            </button>
           </div>
-
-          <div
-            style={{
-              background: "var(--surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "12px",
-              padding: "14px 16px",
-            }}
-          >
+        ) : (
+          <>
+            {/* Saved Grades Package Card */}
             <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                color: "var(--text-muted)",
-                fontSize: "12px",
-                marginBottom: "6px",
-              }}
-            >
-              <span>مستوفون لجميع المشاريع</span>
-              <ClipboardCheck size={15} strokeWidth={1.5} color="var(--success-ink)" />
-            </div>
-            <div style={{ fontSize: "22px", fontWeight: 700, color: "var(--success-ink)" }}>
-              {auditStats.completeCount}
-              <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--warning-ink)", marginRight: "8px" }}>
-                ({auditStats.incompleteCount} ناقص تقييم)
-              </span>
-            </div>
-          </div>
-
-          <div
-            style={{
-              background: "var(--surface)",
-              border: "1px solid var(--border)",
-              borderRadius: "12px",
-              padding: "14px 16px",
-            }}
-          >
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                color: "var(--text-muted)",
-                fontSize: "12px",
-                marginBottom: "6px",
-              }}
-            >
-              <span>محرومون / بلا أي مشروع</span>
-              <AlertTriangle size={15} strokeWidth={1.5} color="var(--error-ink)" />
-            </div>
-            <div
-              style={{
-                fontSize: "22px",
-                fontWeight: 700,
-                color: auditStats.deprivedCount > 0 ? "var(--error-ink)" : "var(--success-ink)",
-              }}
-            >
-              {auditStats.deprivedCount}
-              <span style={{ fontSize: "12px", fontWeight: 500, color: "var(--text-muted)", marginRight: "6px" }}>
-                حالة
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Navigation Tabs */}
-        <div
-          style={{
-            display: "flex",
-            gap: "8px",
-            marginBottom: "18px",
-            overflowX: "auto",
-            paddingBottom: "4px",
-            borderBottom: "1px solid var(--border)",
-          }}
-        >
-          {[
-            {
-              id: "exports",
-              label: "تصدير الكشوف الرسمية (Word & Excel)",
-              icon: <FileSpreadsheet size={15} strokeWidth={1.5} />,
-            },
-            {
-              id: "ledger",
-              label: `المراجعة الحية للدرجات (${computedRows.length})`,
-              icon: <Table2 size={15} strokeWidth={1.5} />,
-            },
-            {
-              id: "settings",
-              label: "أوزان المشاريع والسكاشن والتقريب",
-              icon: <Settings2 size={15} strokeWidth={1.5} />,
-            },
-          ].map((tab) => {
-            const active = activeView === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveView(tab.id as any)}
-                style={{
-                  background: active ? "var(--primary)" : "var(--surface)",
-                  color: active ? "#ffffff" : "var(--text-secondary)",
-                  border: active ? "1px solid var(--primary)" : "1px solid var(--border-light)",
-                  padding: "9px 14px",
-                  borderRadius: "8px",
-                  fontSize: "13px",
-                  fontWeight: active ? 600 : 500,
-                  cursor: "pointer",
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: "7px",
-                  whiteSpace: "nowrap",
-                  margin: "0 0 8px 0",
-                }}
-              >
-                {tab.icon}
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
-
-        {/* ============================================================
-            VIEW 1: OFFICIAL EXPORTS (WORD + EXCEL + PDF/PRINT)
-           ============================================================ */}
-        {activeView === "exports" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
-            {/* Quick Active Config Bar */}
-            <div
-              className="tabular-nums"
               style={{
                 background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: "10px",
-                padding: "12px 16px",
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                flexWrap: "wrap",
-                gap: "10px",
-                fontSize: "12.5px",
+                border: "1px solid rgba(16, 185, 129, 0.35)",
+                borderRadius: "14px",
+                padding: "16px 18px",
               }}
             >
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "14px", color: "var(--text-secondary)" }}>
-                <span>
-                  المشاريع النشطة: <strong style={{ color: "var(--text)" }}>{projects.length}</strong> (إجمالي{" "}
-                  <strong style={{ color: "var(--accent-ink)" }}>{auditStats.totalProjectsWeight}</strong> درجة)
-                </span>
-                <span>|</span>
-                <span>
-                  الحضور:{" "}
-                  <strong style={{ color: "var(--text)" }}>
-                    {mergeAttendance
-                      ? `مدمج (${attendancePoints} درجة/أسبوع — حد أقصى ${auditStats.maxPossibleAttendance})`
-                      : "منفصل عن المجموع"}
-                  </strong>
-                </span>
-                <span>|</span>
-                <span>
-                  التقريب:{" "}
-                  <strong style={{ color: "var(--text)" }}>
-                    {roundingMethod === "integer"
-                      ? "عدد صحيح"
-                      : roundingMethod === "half"
-                      ? "نصف درجة (0.5)"
-                      : roundingMethod === "decimal"
-                      ? "عشري (0.1)"
-                      : "بدون تقريب"}
-                  </strong>
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setActiveView("settings")}
+              <div
                 style={{
-                  background: "var(--bg-deep)",
-                  color: "var(--accent-ink)",
-                  border: "1px solid var(--border-light)",
-                  padding: "6px 12px",
-                  borderRadius: "6px",
-                  fontSize: "12px",
-                  fontWeight: 500,
-                  cursor: "pointer",
-                  margin: 0,
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "flex-start",
+                  flexWrap: "wrap",
+                  gap: "12px",
                 }}
               >
-                تعديل الأوزان والسكاشن
-              </button>
-            </div>
-
-            {/* Report Cards Grid */}
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fit, minmax(320px, 1fr))",
-                gap: "14px",
-              }}
-            >
-              {reportCards.map((card) => {
-                const wordBusy = busyExportKey === `${card.id}_word`;
-                const excelBusy = busyExportKey === `${card.id}_excel`;
-                const pdfBusy = busyExportKey === `${card.id}_pdf_modal`;
-
-                return (
+                <div style={{ display: "flex", alignItems: "flex-start", gap: "12px" }}>
                   <div
-                    key={card.id}
                     style={{
-                      background: "var(--surface)",
-                      border: "1px solid var(--border)",
-                      borderRadius: "12px",
-                      padding: "18px",
+                      width: "40px",
+                      height: "40px",
+                      borderRadius: "10px",
+                      background: "rgba(16, 185, 129, 0.14)",
+                      border: "1px solid rgba(16, 185, 129, 0.32)",
+                      color: "var(--success-ink)",
                       display: "flex",
-                      flexDirection: "column",
-                      justifyContent: "space-between",
-                      gap: "14px",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
                     }}
                   >
-                    <div>
-                      <div
+                    <CheckCircle2 size={21} strokeWidth={1.6} />
+                  </div>
+                  <div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: "8px",
+                        flexWrap: "wrap",
+                        marginBottom: "4px",
+                      }}
+                    >
+                      <span style={{ fontSize: "15px", fontWeight: 700, color: "var(--text)" }}>
+                        1. ملف الدرجات المحفوظ والمرسل من التقارير جاهز
+                      </span>
+                      <span
+                        className="tabular-nums"
                         style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "flex-start",
-                          gap: "8px",
-                          marginBottom: "8px",
+                          fontSize: "11.5px",
+                          padding: "2px 8px",
+                          borderRadius: "6px",
+                          background: "rgba(16, 185, 129, 0.14)",
+                          color: "var(--success-ink)",
+                          fontWeight: 600,
                         }}
                       >
-                        <h3
-                          style={{
-                            margin: 0,
-                            fontSize: "15px",
-                            fontWeight: 600,
-                            color: "var(--text)",
-                            lineHeight: 1.45,
-                          }}
-                        >
-                          {card.title}
-                        </h3>
-                        <span
-                          className="tabular-nums"
-                          style={{
-                            fontSize: "11px",
-                            padding: "3px 8px",
-                            borderRadius: "6px",
-                            background: "var(--bg-deep)",
-                            border: "1px solid var(--border-light)",
-                            color: "var(--text-secondary)",
-                            whiteSpace: "nowrap",
-                            flexShrink: 0,
-                          }}
-                        >
-                          {card.badge}
-                        </span>
-                      </div>
-                      <p
-                        style={{
-                          margin: 0,
-                          fontSize: "12.5px",
-                          color: "var(--text-secondary)",
-                          lineHeight: 1.6,
-                        }}
-                      >
-                        {card.desc}
-                      </p>
+                        {savedPackage.students.length} طالب — العظمى {savedPackage.maxTotalScore} درجة
+                      </span>
                     </div>
-
-                    {/* Paired Word + Excel + PDF/Print Buttons */}
-                    <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
-                        <button
-                          type="button"
-                          onClick={() => handleExportAction(card.id, "word")}
-                          disabled={Boolean(busyExportKey)}
-                          style={{
-                            background: "#1d4ed8",
-                            color: "#ffffff",
-                            border: "1px solid #3b82f6",
-                            padding: "10px 12px",
-                            borderRadius: "8px",
-                            fontSize: "13px",
-                            fontWeight: 600,
-                            cursor: busyExportKey ? "not-allowed" : "pointer",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            gap: "6px",
-                            margin: 0,
-                          }}
-                        >
-                          <FileText size={15} strokeWidth={1.6} />
-                          <span>{wordBusy ? "جاري التحميل..." : "تحميل Word"}</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => handleExportAction(card.id, "excel")}
-                          disabled={Boolean(busyExportKey)}
-                          style={{
-                            background: "#059669",
-                            color: "#ffffff",
-                            border: "1px solid #10b981",
-                            padding: "10px 12px",
-                            borderRadius: "8px",
-                            fontSize: "13px",
-                            fontWeight: 600,
-                            cursor: busyExportKey ? "not-allowed" : "pointer",
-                            display: "inline-flex",
-                            alignItems: "center",
-                            justifyContent: "center",
-                            gap: "6px",
-                            margin: 0,
-                          }}
-                        >
-                          <FileSpreadsheet size={15} strokeWidth={1.6} />
-                          <span>{excelBusy ? "جاري التجهيز..." : "تحميل Excel"}</span>
-                        </button>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => handleExportAction(card.id, "pdf_modal")}
-                        disabled={Boolean(busyExportKey)}
-                        style={{
-                          background: "var(--bg-deep)",
-                          color: "var(--text)",
-                          border: "1px solid var(--border-light)",
-                          padding: "9px 12px",
-                          borderRadius: "8px",
-                          fontSize: "12.5px",
-                          fontWeight: 500,
-                          cursor: busyExportKey ? "not-allowed" : "pointer",
-                          display: "inline-flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          gap: "6px",
-                          margin: 0,
-                        }}
-                      >
-                        <Printer size={14} strokeWidth={1.5} />
-                        <span>{pdfBusy ? "جاري الفتح..." : "طباعة مباشرة / تحميل PDF"}</span>
-                      </button>
+                    <div
+                      className="tabular-nums"
+                      style={{ fontSize: "12.5px", color: "var(--text-secondary)", lineHeight: 1.5 }}
+                    >
+                      آخر تحديث:{" "}
+                      <strong>
+                        {new Date(savedPackage.sentAt).toLocaleString("ar-EG", {
+                          dateStyle: "medium",
+                          timeStyle: "short",
+                        })}
+                      </strong>{" "}
+                      &nbsp;|&nbsp; السكاشن: <strong>{savedPackage.selectedSections.join(" ، ")}</strong>{" "}
+                      &nbsp;|&nbsp; متوقف على رفع ملف الكنترول الأصلي بالأسفل.
                     </div>
                   </div>
-                );
-              })}
-            </div>
-          </div>
-        )}
+                </div>
 
-        {/* ============================================================
-            VIEW 2: LIVE INTERACTIVE CONTROL LEDGER
-           ============================================================ */}
-        {activeView === "ledger" && (
-          <div>
-            {/* Search & Status Filter Toolbar */}
-            <div
-              style={{
-                background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: "12px",
-                padding: "14px",
-                marginBottom: "14px",
-                display: "flex",
-                flexWrap: "wrap",
-                gap: "10px",
-                alignItems: "center",
-                justifyContent: "space-between",
-              }}
-            >
-              <div style={{ position: "relative", flex: "1 1 240px", minWidth: "200px" }}>
-                <Search
-                  size={15}
-                  strokeWidth={1.5}
-                  style={{
-                    position: "absolute",
-                    right: "11px",
-                    top: "50%",
-                    transform: "translateY(-50%)",
-                    color: "var(--text-muted)",
-                    pointerEvents: "none",
-                  }}
-                />
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="بحث باسم الطالب أو الكود..."
-                  style={{
-                    width: "100%",
-                    padding: "9px 34px 9px 12px",
-                    background: "var(--bg-deep)",
-                    border: "1px solid var(--border-light)",
-                    borderRadius: "8px",
-                    color: "var(--text)",
-                    fontSize: "13px",
-                    outline: "none",
-                    boxSizing: "border-box",
-                    margin: 0,
-                  }}
-                />
+                {/* Quick Backup Actions */}
+                <div style={{ display: "flex", gap: "6px", flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowSavedPreview(!showSavedPreview)}
+                    style={{
+                      background: "var(--bg-deep)",
+                      color: "var(--text)",
+                      border: "1px solid var(--border-light)",
+                      padding: "7px 11px",
+                      borderRadius: "7px",
+                      fontSize: "12px",
+                      fontWeight: 500,
+                      cursor: "pointer",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      margin: 0,
+                    }}
+                  >
+                    <Eye size={14} strokeWidth={1.5} />
+                    <span>{showSavedPreview ? "إخفاء المعاينة" : "معاينة الدرجات"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportSavedBackup("word")}
+                    style={{
+                      background: "#1d4ed8",
+                      color: "#fff",
+                      border: "1px solid #3b82f6",
+                      padding: "7px 11px",
+                      borderRadius: "7px",
+                      fontSize: "12px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      margin: 0,
+                    }}
+                  >
+                    <FileText size={13.5} strokeWidth={1.6} />
+                    <span>Word</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportSavedBackup("excel")}
+                    style={{
+                      background: "#059669",
+                      color: "#fff",
+                      border: "1px solid #10b981",
+                      padding: "7px 11px",
+                      borderRadius: "7px",
+                      fontSize: "12px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      margin: 0,
+                    }}
+                  >
+                    <FileSpreadsheet size={13.5} strokeWidth={1.6} />
+                    <span>Excel</span>
+                  </button>
+                </div>
               </div>
 
-              <div style={{ display: "flex", gap: "6px", flexWrap: "wrap", alignItems: "center" }}>
-                <Filter size={14} strokeWidth={1.5} color="var(--text-muted)" />
-                {[
-                  { id: "all", label: `الكل (${computedRows.length})` },
-                  { id: "complete", label: `مستوفٍ (${auditStats.completeCount})` },
-                  { id: "incomplete", label: `ناقص تقييم (${auditStats.incompleteCount})` },
-                  { id: "deprived", label: `محروم (${auditStats.deprivedCount})` },
-                ].map((f) => {
-                  const active = statusFilter === f.id;
-                  return (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => setStatusFilter(f.id as any)}
-                      className="tabular-nums"
-                      style={{
-                        background: active ? "var(--primary)" : "var(--bg-deep)",
-                        color: active ? "#ffffff" : "var(--text-secondary)",
-                        border: active ? "1px solid var(--primary)" : "1px solid var(--border-light)",
-                        padding: "6px 11px",
-                        borderRadius: "6px",
-                        fontSize: "12px",
-                        fontWeight: active ? 600 : 500,
-                        cursor: "pointer",
-                        margin: 0,
-                      }}
-                    >
-                      {f.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Responsive Table Container */}
-            <div
-              className="tabular-nums"
-              style={{
-                background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: "12px",
-                overflowX: "auto",
-              }}
-            >
-              <table
-                style={{
-                  width: "100%",
-                  borderCollapse: "collapse",
-                  fontSize: "12.5px",
-                  minWidth: "680px",
-                }}
-              >
-                <thead>
-                  <tr style={{ background: "var(--bg-deep)", borderBottom: "1px solid var(--border)" }}>
-                    <th style={{ padding: "11px 8px", textAlign: "center", width: "42px" }}>#</th>
-                    <th style={{ padding: "11px 8px", textAlign: "center", width: "95px" }}>الكود</th>
-                    <th style={{ padding: "11px 10px", textAlign: "right", minWidth: "180px" }}>
-                      اسم الطالب
-                    </th>
-                    <th style={{ padding: "11px 8px", textAlign: "center", width: "70px" }}>
-                      السكشن
-                    </th>
-                    <th style={{ padding: "11px 8px", textAlign: "center", width: "90px" }}>
-                      الحضور
-                      <div style={{ fontSize: "10.5px", color: "var(--text-muted)", fontWeight: 400 }}>
-                        ({auditStats.maxPossibleAttendance} د)
-                      </div>
-                    </th>
-                    {projects.map((p) => {
-                      const w =
-                        projectWeights[p.id] !== undefined ? projectWeights[p.id] : p.max_score;
-                      return (
-                        <th key={p.id} style={{ padding: "11px 8px", textAlign: "center" }}>
-                          {p.name}
-                          <div
-                            style={{ fontSize: "10.5px", color: "var(--text-muted)", fontWeight: 400 }}
-                          >
-                            (من {w})
-                          </div>
-                        </th>
-                      );
-                    })}
-                    <th
-                      style={{
-                        padding: "11px 10px",
-                        textAlign: "center",
-                        width: "110px",
-                        background: "rgba(56, 189, 248, 0.08)",
-                        color: "var(--accent-ink)",
-                      }}
-                    >
-                      المجموع
-                      <div style={{ fontSize: "10.5px", fontWeight: 500 }}>
-                        (من {auditStats.maxTotalCoursework})
-                      </div>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {ledgerRows.length === 0 ? (
-                    <tr>
-                      <td
-                        colSpan={6 + projects.length}
-                        style={{
-                          padding: "28px",
-                          textAlign: "center",
-                          color: "var(--text-muted)",
-                        }}
-                      >
-                        لا توجد نتائج مطابقة للفلتر الحالي.
-                      </td>
-                    </tr>
-                  ) : (
-                    ledgerRows.map((r, idx) => (
-                      <tr
-                        key={r.id}
-                        style={{
-                          borderBottom: "1px solid var(--border)",
-                          background: r.isDeprived ? "rgba(239, 68, 68, 0.05)" : "transparent",
-                        }}
-                      >
-                        <td style={{ padding: "9px 8px", textAlign: "center", color: "var(--text-muted)" }}>
-                          {idx + 1}
-                        </td>
-                        <td style={{ padding: "9px 8px", textAlign: "center", fontWeight: 600 }}>
-                          {r.studentCode}
-                        </td>
-                        <td style={{ padding: "9px 10px", textAlign: "right", fontWeight: 600 }}>
-                          <div>{r.fullName}</div>
-                          {(r.isDeprived || r.isIncomplete) && (
-                            <span
-                              style={{
-                                display: "inline-block",
-                                marginTop: "2px",
-                                fontSize: "10.5px",
-                                padding: "1px 6px",
-                                borderRadius: "4px",
-                                background: r.isDeprived
-                                  ? "rgba(239, 68, 68, 0.14)"
-                                  : "rgba(245, 158, 11, 0.14)",
-                                color: r.isDeprived ? "var(--error-ink)" : "var(--warning-ink)",
-                              }}
-                            >
-                              {r.statusLabel}
-                            </span>
-                          )}
-                        </td>
-                        <td style={{ padding: "9px 8px", textAlign: "center" }}>{r.section}</td>
-                        <td style={{ padding: "9px 8px", textAlign: "center" }}>
-                          <span style={{ fontWeight: 600 }}>{r.displayAttendanceScore}</span>
-                          <span style={{ fontSize: "11px", color: "var(--text-muted)", marginRight: "4px" }}>
-                            ({r.countedWeeks} أ)
-                          </span>
-                        </td>
-                        {projects.map((p) => {
-                          const cell = r.perProject[p.id];
-                          return (
-                            <td
-                              key={p.id}
-                              style={{
-                                padding: "9px 8px",
-                                textAlign: "center",
-                                color: cell?.hasEval ? "var(--text)" : "var(--error-ink)",
-                                fontWeight: cell?.hasEval ? 500 : 600,
-                              }}
-                            >
-                              {cell?.hasEval ? cell.displayWeighted : "—"}
-                            </td>
-                          );
-                        })}
-                        <td
-                          style={{
-                            padding: "9px 10px",
-                            textAlign: "center",
-                            fontWeight: 700,
-                            fontSize: "14px",
-                            background: "rgba(56, 189, 248, 0.06)",
-                            color: r.isDeprived ? "var(--error-ink)" : "var(--accent-ink)",
-                          }}
-                        >
-                          {r.finalTotal}
-                        </td>
+              {showSavedPreview && (
+                <div
+                  className="tabular-nums"
+                  style={{
+                    marginTop: "14px",
+                    borderTop: "1px solid var(--border)",
+                    paddingTop: "12px",
+                    maxHeight: "250px",
+                    overflowY: "auto",
+                    overflowX: "auto",
+                  }}
+                >
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: "12px" }}>
+                    <thead>
+                      <tr style={{ background: "var(--bg-deep)", borderBottom: "1px solid var(--border)" }}>
+                        <th style={{ padding: "7px", textAlign: "center" }}>#</th>
+                        <th style={{ padding: "7px", textAlign: "center" }}>الكود</th>
+                        <th style={{ padding: "7px", textAlign: "right" }}>اسم الطالب</th>
+                        <th style={{ padding: "7px", textAlign: "center" }}>السكشن</th>
+                        {savedPackage.availableFields.slice(0, 4).map((f) => (
+                          <th key={f.key} style={{ padding: "7px", textAlign: "center" }}>
+                            {f.shortLabel}
+                          </th>
+                        ))}
                       </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
+                    </thead>
+                    <tbody>
+                      {savedPackage.students.map((s, idx) => (
+                        <tr key={s.studentId} style={{ borderBottom: "1px solid var(--border)" }}>
+                          <td style={{ padding: "6px", textAlign: "center", color: "var(--text-muted)" }}>
+                            {idx + 1}
+                          </td>
+                          <td style={{ padding: "6px", textAlign: "center" }}>{s.studentCode || "—"}</td>
+                          <td style={{ padding: "6px", textAlign: "right", fontWeight: 600 }}>
+                            {s.fullName}
+                          </td>
+                          <td style={{ padding: "6px", textAlign: "center" }}>{s.section}</td>
+                          {savedPackage.availableFields.slice(0, 4).map((f) => (
+                            <td
+                              key={f.key}
+                              style={{
+                                padding: "6px",
+                                textAlign: "center",
+                                fontWeight: f.key === "final_total" ? 700 : 500,
+                                color: f.key === "final_total" ? "var(--accent-ink)" : "var(--text)",
+                              }}
+                            >
+                              {s.scores[f.key] ?? 0}
+                            </td>
+                          ))}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
-          </div>
-        )}
 
-        {/* ============================================================
-            VIEW 3: CONTROL SETTINGS, WEIGHTS & SECTIONS
-           ============================================================ */}
-        {activeView === "settings" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: "16px" }}>
-            {/* Sections Selection */}
+            {/* ================================================================
+                STEP 2: UPLOAD OFFICIAL CONTROL EXCEL FILE
+               ================================================================ */}
             <div
               style={{
                 background: "var(--surface)",
                 border: "1px solid var(--border)",
-                borderRadius: "12px",
-                padding: "16px",
+                borderRadius: "14px",
+                padding: "18px",
               }}
             >
               <div
@@ -1868,367 +1056,1248 @@ export default function ControlPage({ params }: { params: Promise<{ id: string }
                   marginBottom: "12px",
                 }}
               >
-                <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                  <FolderKanban size={16} strokeWidth={1.5} color="var(--accent-ink)" />
-                  <span style={{ fontSize: "14px", fontWeight: 600 }}>
-                    تحديد السكاشن المدرجة في كشوف الكنترول
-                  </span>
-                </div>
-                <div style={{ display: "flex", gap: "8px" }}>
+                <h2 style={{ margin: 0, fontSize: "15px", fontWeight: 700, display: "flex", alignItems: "center", gap: "8px" }}>
+                  <Upload size={17} strokeWidth={1.6} color="var(--accent-ink)" />
+                  <span>2. رفع ملف الكنترول الأصلي المستلم من الكلية</span>
+                </h2>
+                {workbookData && (
                   <button
                     type="button"
-                    onClick={() => setSelectedSections([...availableSections])}
+                    onClick={() => fileInputRef.current?.click()}
                     style={{
-                      background: "rgba(56, 189, 248, 0.12)",
+                      background: "var(--bg-deep)",
                       color: "var(--accent-ink)",
-                      border: "1px solid rgba(56, 189, 248, 0.35)",
-                      padding: "5px 10px",
-                      borderRadius: "6px",
+                      border: "1px solid var(--border-light)",
+                      padding: "6px 12px",
+                      borderRadius: "7px",
                       fontSize: "12px",
+                      fontWeight: 600,
                       cursor: "pointer",
                       display: "inline-flex",
                       alignItems: "center",
-                      gap: "4px",
+                      gap: "5px",
                       margin: 0,
                     }}
                   >
-                    <Check size={13} strokeWidth={1.5} />
-                    <span>تحديد الكل ({availableSections.length})</span>
+                    <RefreshCw size={13} strokeWidth={1.6} />
+                    <span>تغيير الملف المرفوع</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => setSelectedSections([])}
-                    style={{
-                      background: "rgba(239, 68, 68, 0.12)",
-                      color: "var(--error-ink)",
-                      border: "1px solid rgba(239, 68, 68, 0.35)",
-                      padding: "5px 10px",
-                      borderRadius: "6px",
-                      fontSize: "12px",
-                      cursor: "pointer",
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: "4px",
-                      margin: 0,
-                    }}
-                  >
-                    <X size={13} strokeWidth={1.5} />
-                    <span>إلغاء التحديد</span>
-                  </button>
-                </div>
+                )}
               </div>
 
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fill, minmax(125px, 1fr))",
-                  gap: "8px",
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".xlsx,.xls,.csv"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) handleFileUpload(f);
+                  e.target.value = "";
                 }}
-              >
-                {availableSections.map((sec) => {
-                  const checked = selectedSections.includes(sec);
-                  const count = students.filter((s) => getEffectiveSection(s) === sec).length;
-                  return (
-                    <div
-                      key={sec}
-                      onClick={() =>
-                        setSelectedSections(
-                          checked
-                            ? selectedSections.filter((x) => x !== sec)
-                            : [...selectedSections, sec]
-                        )
-                      }
-                      className="tabular-nums"
-                      style={{
-                        padding: "9px 12px",
-                        borderRadius: "8px",
-                        background: checked ? "rgba(16, 185, 129, 0.14)" : "var(--bg-deep)",
-                        border: checked
-                          ? "1px solid var(--success)"
-                          : "1px solid var(--border-light)",
-                        cursor: "pointer",
-                        display: "flex",
-                        alignItems: "center",
-                        gap: "8px",
-                      }}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        onChange={() => {}}
-                        style={{ accentColor: "var(--success)", width: "15px", height: "15px" }}
-                      />
-                      <div>
-                        <div style={{ fontSize: "13px", fontWeight: 600 }}>
-                          {sec === "تخلفات" ? "تخلفات" : `سكشن ${sec}`}
-                        </div>
-                        <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
-                          {count} طالب
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
+              />
 
-            {/* Attendance Scoring Settings */}
-            <div
-              style={{
-                background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: "12px",
-                padding: "16px",
-              }}
-            >
-              <h4
-                style={{
-                  margin: "0 0 14px 0",
-                  fontSize: "14px",
-                  fontWeight: 600,
-                  borderBottom: "1px solid var(--border)",
-                  paddingBottom: "8px",
-                }}
-              >
-                معادلة درجات الحضور والغياب
-              </h4>
-
-              <div
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
-                  gap: "14px",
-                  marginBottom: "14px",
-                }}
-              >
-                <div>
-                  <label
-                    style={{
-                      display: "block",
-                      fontSize: "12.5px",
-                      color: "var(--text-secondary)",
-                      marginBottom: "6px",
-                    }}
-                  >
-                    درجة كل أسبوع حضور فعلي:
-                  </label>
-                  <input
-                    type="number"
-                    step="0.25"
-                    min="0"
-                    value={attendancePoints}
-                    onChange={(e) => setAttendancePoints(parseFloat(e.target.value) || 0)}
-                    className="tabular-nums"
-                    style={{
-                      width: "100%",
-                      padding: "9px 12px",
-                      background: "var(--bg-deep)",
-                      border: "1px solid var(--border-light)",
-                      borderRadius: "8px",
-                      color: "var(--text)",
-                      fontSize: "14px",
-                      boxSizing: "border-box",
-                      margin: 0,
-                    }}
-                  />
-                </div>
-
-                <div>
-                  <label
-                    style={{
-                      display: "block",
-                      fontSize: "12.5px",
-                      color: "var(--text-secondary)",
-                      marginBottom: "6px",
-                    }}
-                  >
-                    الحد الأقصى لدرجة الحضور (0 = بدون سقف):
-                  </label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    min="0"
-                    value={maxAttendanceScore}
-                    onChange={(e) => setMaxAttendanceScore(parseFloat(e.target.value) || 0)}
-                    className="tabular-nums"
-                    style={{
-                      width: "100%",
-                      padding: "9px 12px",
-                      background: "var(--bg-deep)",
-                      border: "1px solid var(--border-light)",
-                      borderRadius: "8px",
-                      color: "var(--text)",
-                      fontSize: "14px",
-                      boxSizing: "border-box",
-                      margin: 0,
-                    }}
-                  />
-                </div>
-              </div>
-
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "20px", fontSize: "13px" }}>
-                <label
-                  style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer" }}
+              {!workbookData ? (
+                <div
+                  onClick={() => !parsingFile && fileInputRef.current?.click()}
+                  onDragOver={(e) => e.preventDefault()}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const f = e.dataTransfer.files?.[0];
+                    if (f) handleFileUpload(f);
+                  }}
+                  style={{
+                    border: "1.5px dashed var(--border-light)",
+                    background: "var(--bg-deep)",
+                    borderRadius: "12px",
+                    padding: "28px 18px",
+                    textAlign: "center",
+                    cursor: parsingFile ? "wait" : "pointer",
+                  }}
                 >
-                  <input
-                    type="checkbox"
-                    checked={mergeAttendance}
-                    onChange={(e) => setMergeAttendance(e.target.checked)}
-                    style={{ width: "16px", height: "16px", accentColor: "var(--primary)" }}
+                  <FileSpreadsheet
+                    size={32}
+                    strokeWidth={1.5}
+                    color="var(--success-ink)"
+                    style={{ marginBottom: "10px" }}
                   />
-                  <span>دمج درجة الحضور ضمن المجموع النهائي لأعمال السنة</span>
-                </label>
-
-                <label
-                  style={{ display: "inline-flex", alignItems: "center", gap: "8px", cursor: "pointer" }}
-                >
-                  <input
-                    type="checkbox"
-                    checked={countExcusedAsPresent}
-                    onChange={(e) => setCountExcusedAsPresent(e.target.checked)}
-                    style={{ width: "16px", height: "16px", accentColor: "var(--primary)" }}
-                  />
-                  <span>احتساب الأسابيع المسجلة (غياب بعذر مقبول) ضمن درجة الحضور</span>
-                </label>
-              </div>
-            </div>
-
-            {/* Project Weights */}
-            <div
-              style={{
-                background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: "12px",
-                padding: "16px",
-              }}
-            >
-              <div
-                style={{
-                  display: "flex",
-                  justifyContent: "space-between",
-                  alignItems: "center",
-                  borderBottom: "1px solid var(--border)",
-                  paddingBottom: "8px",
-                  marginBottom: "14px",
-                }}
-              >
-                <h4 style={{ margin: 0, fontSize: "14px", fontWeight: 600 }}>
-                  أوزان وتحجيم المشاريع النشطة ({projects.length})
-                </h4>
-                <span className="tabular-nums" style={{ fontSize: "12.5px", color: "var(--accent-ink)", fontWeight: 600 }}>
-                  مجموع أوزان المشاريع: {auditStats.totalProjectsWeight} درجة
-                </span>
-              </div>
-
-              {projects.length === 0 ? (
-                <div style={{ color: "var(--text-muted)", fontSize: "13px", textAlign: "center", padding: "12px" }}>
-                  لا توجد مشاريع نشطة مسجلة في هذا المقرر حالياً.
+                  <div style={{ fontSize: "14.5px", fontWeight: 600, marginBottom: "4px" }}>
+                    {parsingFile
+                      ? "جاري قراءة وتحليل أعمدة ملف الكنترول..."
+                      : "اضغط هنا لاختيار ملف الكنترول الأصلي (أو اسحب الملف وأفلته هنا)"}
+                  </div>
+                  <div style={{ fontSize: "12px", color: "var(--text-muted)" }}>
+                    يدعم ملفات Excel الرسمية (.xlsx و .xls) وملفات (.csv) مع الحفاظ الكامل على التنسيقات والمعادلات الأصلية
+                  </div>
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-                  {projects.map((p) => (
+                <div
+                  style={{
+                    background: "var(--bg-deep)",
+                    border: "1px solid var(--border)",
+                    borderRadius: "10px",
+                    padding: "14px",
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))",
+                    gap: "12px",
+                    alignItems: "end",
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: "11.5px", color: "var(--text-muted)", marginBottom: "4px" }}>
+                      الملف المرفوع حالياً:
+                    </div>
                     <div
-                      key={p.id}
                       style={{
+                        fontSize: "13.5px",
+                        fontWeight: 600,
+                        color: "var(--success-ink)",
                         display: "flex",
-                        justifyContent: "space-between",
                         alignItems: "center",
-                        padding: "10px 14px",
-                        borderRadius: "8px",
-                        background: "var(--bg-deep)",
-                        border: "1px solid var(--border)",
-                        gap: "12px",
-                        flexWrap: "wrap",
+                        gap: "6px",
+                        wordBreak: "break-all",
                       }}
                     >
-                      <div>
-                        <div style={{ fontSize: "14px", fontWeight: 600 }}>{p.name}</div>
-                        <div className="tabular-nums" style={{ fontSize: "12px", color: "var(--text-muted)" }}>
-                          مرصود أثناء التيرم من: {p.max_score} درجة
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
-                        <span style={{ fontSize: "12.5px", color: "var(--text-secondary)" }}>
-                          الوزن الحقيقي بالكنترول:
-                        </span>
-                        <input
-                          type="number"
-                          step="0.5"
-                          min="0"
-                          value={
-                            projectWeights[p.id] !== undefined ? projectWeights[p.id] : p.max_score
-                          }
-                          onChange={(e) =>
-                            setProjectWeights((prev) => ({
-                              ...prev,
-                              [p.id]: parseFloat(e.target.value) || 0,
-                            }))
-                          }
-                          className="tabular-nums"
-                          style={{
-                            width: "84px",
-                            padding: "7px 8px",
-                            background: "var(--surface)",
-                            border: "1px solid var(--border-light)",
-                            borderRadius: "8px",
-                            color: "var(--accent-ink)",
-                            fontWeight: 600,
-                            fontSize: "14px",
-                            textAlign: "center",
-                            margin: 0,
-                          }}
-                        />
-                      </div>
+                      <FileSpreadsheet size={16} strokeWidth={1.6} />
+                      <span>{workbookData.fileName}</span>
                     </div>
-                  ))}
+                  </div>
+
+                  {workbookData.sheets.length > 1 && (
+                    <div>
+                      <label
+                        style={{
+                          display: "block",
+                          fontSize: "12px",
+                          color: "var(--text-secondary)",
+                          marginBottom: "5px",
+                        }}
+                      >
+                        ورقة العمل داخل الملف (Sheet):
+                      </label>
+                      <select
+                        value={selectedSheetIdx}
+                        onChange={(e) => handleSheetChange(Number(e.target.value))}
+                        style={{
+                          width: "100%",
+                          padding: "8px 10px",
+                          background: "var(--surface)",
+                          border: "1px solid var(--border-light)",
+                          borderRadius: "7px",
+                          color: "var(--text)",
+                          fontSize: "13px",
+                          margin: 0,
+                        }}
+                      >
+                        {workbookData.sheets.map((sh, i) => (
+                          <option key={sh.name + i} value={i}>
+                            {sh.name} ({sh.totalRows} صف)
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label
+                      style={{
+                        display: "block",
+                        fontSize: "12px",
+                        color: "var(--text-secondary)",
+                        marginBottom: "5px",
+                      }}
+                    >
+                      رقم صف عناوين الأعمدة (تم اكتشافه تلقائياً):
+                    </label>
+                    <select
+                      value={headerRowNumber}
+                      onChange={(e) => handleHeaderRowChange(Number(e.target.value))}
+                      className="tabular-nums"
+                      style={{
+                        width: "100%",
+                        padding: "8px 10px",
+                        background: "var(--surface)",
+                        border: "1px solid var(--border-light)",
+                        borderRadius: "7px",
+                        color: "var(--text)",
+                        fontSize: "13px",
+                        margin: 0,
+                      }}
+                    >
+                      {Array.from({ length: Math.min(25, activeSheet?.totalRows || 25) }, (_, i) => i + 1).map(
+                        (rNum) => {
+                          const rowPreview = Object.values(activeSheet?.rawPreviewRows?.[rNum] || {})
+                            .filter(Boolean)
+                            .slice(0, 4)
+                            .join(" | ");
+                          return (
+                            <option key={rNum} value={rNum}>
+                              الصف {rNum}: {rowPreview ? rowPreview.slice(0, 55) : "(فارغ)"}
+                            </option>
+                          );
+                        }
+                      )}
+                    </select>
+                  </div>
+                </div>
+              )}
+
+              {parseError && (
+                <div
+                  style={{
+                    marginTop: "12px",
+                    padding: "10px 12px",
+                    borderRadius: "8px",
+                    background: "rgba(239, 68, 68, 0.12)",
+                    border: "1px solid rgba(239, 68, 68, 0.35)",
+                    color: "var(--error-ink)",
+                    fontSize: "13px",
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "8px",
+                  }}
+                >
+                  <AlertTriangle size={16} strokeWidth={1.5} />
+                  <span>{parseError}</span>
                 </div>
               )}
             </div>
 
-            {/* Rounding Mode */}
-            <div
-              style={{
-                background: "var(--surface)",
-                border: "1px solid var(--border)",
-                borderRadius: "12px",
-                padding: "16px",
-              }}
-            >
-              <h4
+            {/* ================================================================
+                STEP 3: COLUMN MAPPING (CHOOSE EXACTLY WHERE GRADES LAND)
+               ================================================================ */}
+            {workbookData && activeSheet && (
+              <div
                 style={{
-                  margin: "0 0 12px 0",
-                  fontSize: "14px",
-                  fontWeight: 600,
-                  borderBottom: "1px solid var(--border)",
-                  paddingBottom: "8px",
+                  background: "var(--surface)",
+                  border: "1px solid var(--border)",
+                  borderRadius: "14px",
+                  padding: "18px",
                 }}
               >
-                نظام تقريب الكسور في الكشوف النهائية
-              </h4>
-              <div style={{ display: "flex", flexWrap: "wrap", gap: "16px", fontSize: "13px" }}>
-                {[
-                  { id: "integer", label: "لأقرب عدد صحيح (مثال: 15)" },
-                  { id: "half", label: "لأقرب نصف درجة (مثال: 14.5)" },
-                  { id: "decimal", label: "علامة عشرية واحدة (مثال: 14.3)" },
-                  { id: "none", label: "بدون تقريب" },
-                ].map((opt) => (
-                  <label
-                    key={opt.id}
-                    style={{ display: "inline-flex", alignItems: "center", gap: "6px", cursor: "pointer" }}
+                <h2
+                  style={{
+                    margin: "0 0 6px 0",
+                    fontSize: "15px",
+                    fontWeight: 700,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "8px",
+                  }}
+                >
+                  <Link2 size={17} strokeWidth={1.6} color="var(--accent-ink)" />
+                  <span>3. توصيل الأعمدة وتحديد خانة نزول الدرجة بالظبط</span>
+                </h2>
+                <p style={{ margin: "0 0 14px 0", fontSize: "12.5px", color: "var(--text-secondary)" }}>
+                  حدد عمود اسم الطالب في ملف الكنترول، ثم اختر العمود الذي تريد إنزال الدرجة داخله (يمكنك توصيل درجة واحدة أو أكثر من درجة بأعمدة مختلفة).
+                </p>
+
+                {/* Student Name & Optional Code Column Selectors */}
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(250px, 1fr))",
+                    gap: "12px",
+                    marginBottom: "16px",
+                    paddingBottom: "14px",
+                    borderBottom: "1px solid var(--border)",
+                  }}
+                >
+                  <div>
+                    <label
+                      style={{
+                        display: "block",
+                        fontSize: "12.5px",
+                        fontWeight: 600,
+                        color: "var(--text)",
+                        marginBottom: "6px",
+                      }}
+                    >
+                      عمود (اسم الطالب) في ملف الكنترول الأصلي:
+                    </label>
+                    <select
+                      value={nameColNumber ?? ""}
+                      onChange={(e) =>
+                        setNameColNumber(e.target.value ? Number(e.target.value) : null)
+                      }
+                      style={{
+                        width: "100%",
+                        padding: "9px 10px",
+                        background: "var(--bg-deep)",
+                        border: nameColNumber
+                          ? "1px solid var(--success)"
+                          : "1px solid var(--error)",
+                        borderRadius: "8px",
+                        color: "var(--text)",
+                        fontSize: "13px",
+                        margin: 0,
+                      }}
+                    >
+                      <option value="">-- اختر عمود اسم الطالب --</option>
+                      {sheetColumns.map((col) => (
+                        <option key={col.colNumber} value={col.colNumber}>
+                          عمود [{col.colLetter}] — {col.headerText}
+                          {col.sampleValues[0] ? ` (مثال: ${col.sampleValues[0].slice(0, 26)})` : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label
+                      style={{
+                        display: "block",
+                        fontSize: "12.5px",
+                        fontWeight: 500,
+                        color: "var(--text-secondary)",
+                        marginBottom: "6px",
+                      }}
+                    >
+                      عمود كود الطالب بملف الكنترول (اختياري — الاسم وحده يكفي):
+                    </label>
+                    <select
+                      value={codeColNumber ?? ""}
+                      onChange={(e) =>
+                        setCodeColNumber(e.target.value ? Number(e.target.value) : null)
+                      }
+                      style={{
+                        width: "100%",
+                        padding: "9px 10px",
+                        background: "var(--bg-deep)",
+                        border: "1px solid var(--border-light)",
+                        borderRadius: "8px",
+                        color: "var(--text)",
+                        fontSize: "13px",
+                        margin: 0,
+                      }}
+                    >
+                      <option value="">بدون عمود كود (المطابقة الذكية بالاسم)</option>
+                      {sheetColumns
+                        .filter((c) => c.colNumber !== nameColNumber)
+                        .map((col) => (
+                          <option key={col.colNumber} value={col.colNumber}>
+                            عمود [{col.colLetter}] — {col.headerText}
+                            {col.sampleValues[0] ? ` (مثال: ${col.sampleValues[0].slice(0, 18)})` : ""}
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                </div>
+
+                {/* Grade Source -> Target Column Connections */}
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginBottom: "14px" }}>
+                  {mappings.map((mp, idx) => {
+                    const selectedTargetCol = sheetColumns.find(
+                      (c) => c.colNumber === mp.targetColNumber
+                    );
+                    return (
+                      <div
+                        key={mp.id}
+                        style={{
+                          background: "var(--bg-deep)",
+                          border: "1px solid var(--border)",
+                          borderRadius: "10px",
+                          padding: "12px",
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))",
+                            gap: "10px",
+                            alignItems: "end",
+                          }}
+                        >
+                          <div>
+                            <label
+                              style={{
+                                display: "block",
+                                fontSize: "12px",
+                                color: "var(--text-secondary)",
+                                marginBottom: "5px",
+                              }}
+                            >
+                              الدرجة المراد أخذها من ملف الدرجات المحفوظ:
+                            </label>
+                            <select
+                              value={mp.sourceFieldKey}
+                              onChange={(e) =>
+                                setMappings((prev) =>
+                                  prev.map((item) =>
+                                    item.id === mp.id
+                                      ? { ...item, sourceFieldKey: e.target.value }
+                                      : item
+                                  )
+                                )
+                              }
+                              style={{
+                                width: "100%",
+                                padding: "9px 10px",
+                                background: "var(--surface)",
+                                border: "1px solid var(--border-light)",
+                                borderRadius: "8px",
+                                color: "var(--text)",
+                                fontSize: "13px",
+                                fontWeight: 600,
+                                margin: 0,
+                              }}
+                            >
+                              {savedPackage.availableFields.map((fld) => (
+                                <option key={fld.key} value={fld.key}>
+                                  {fld.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label
+                              style={{
+                                display: "block",
+                                fontSize: "12px",
+                                color: "var(--accent-ink)",
+                                fontWeight: 600,
+                                marginBottom: "5px",
+                              }}
+                            >
+                              تنزل في أي عمود داخل ملف الكنترول الأصلي؟
+                            </label>
+                            <div style={{ display: "flex", gap: "8px" }}>
+                              <select
+                                value={mp.targetColNumber ?? ""}
+                                onChange={(e) =>
+                                  setMappings((prev) =>
+                                    prev.map((item) =>
+                                      item.id === mp.id
+                                        ? {
+                                            ...item,
+                                            targetColNumber: e.target.value
+                                              ? Number(e.target.value)
+                                              : null,
+                                          }
+                                        : item
+                                    )
+                                  )
+                                }
+                                style={{
+                                  flex: 1,
+                                  padding: "9px 10px",
+                                  background: "var(--surface)",
+                                  border: mp.targetColNumber
+                                    ? "1.5px solid var(--primary)"
+                                    : "1.5px solid var(--warning)",
+                                  borderRadius: "8px",
+                                  color: "var(--text)",
+                                  fontSize: "13px",
+                                  fontWeight: 600,
+                                  margin: 0,
+                                }}
+                              >
+                                <option value="">-- اختر العمود المستهدف لإنزال الدرجة --</option>
+                                {sheetColumns
+                                  .filter((c) => c.colNumber !== nameColNumber)
+                                  .map((col) => (
+                                    <option key={col.colNumber} value={col.colNumber}>
+                                      عمود [{col.colLetter}] — {col.headerText}
+                                      {col.hasFormulas
+                                        ? " (يحتوي على معادلة!)"
+                                        : col.sampleValues[0]
+                                        ? ` (قيم حالية: ${col.sampleValues[0].slice(0, 14)})`
+                                        : " (فارغ وجاهز)"}
+                                    </option>
+                                  ))}
+                              </select>
+
+                              {idx > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setMappings((prev) => prev.filter((item) => item.id !== mp.id))
+                                  }
+                                  title="حذف هذا التوصيل"
+                                  style={{
+                                    background: "rgba(239, 68, 68, 0.12)",
+                                    color: "var(--error-ink)",
+                                    border: "1px solid rgba(239, 68, 68, 0.3)",
+                                    padding: "0 10px",
+                                    borderRadius: "8px",
+                                    cursor: "pointer",
+                                    margin: 0,
+                                  }}
+                                >
+                                  <Trash2 size={15} strokeWidth={1.5} />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+
+                        {selectedTargetCol?.hasFormulas && (
+                          <div
+                            style={{
+                              marginTop: "8px",
+                              padding: "8px 10px",
+                              borderRadius: "7px",
+                              background: "rgba(245, 158, 11, 0.14)",
+                              border: "1px solid rgba(245, 158, 11, 0.35)",
+                              color: "var(--warning-ink)",
+                              fontSize: "12px",
+                              display: "flex",
+                              alignItems: "center",
+                              gap: "6px",
+                            }}
+                          >
+                            <AlertTriangle size={15} strokeWidth={1.6} />
+                            <span>
+                              تنبيه: العمود [{selectedTargetCol.colLetter} —{" "}
+                              {selectedTargetCol.headerText}] يحتوي على معادلة تلقائية (
+                              <code>{selectedTargetCol.formulaExample}</code>). تأكد أنك لم تختر عمود المجموع الكلي بالخطأ!
+                            </span>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: "10px",
+                  }}
+                >
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setMappings((prev) => [
+                        ...prev,
+                        {
+                          id: `map_${Date.now()}`,
+                          sourceFieldKey:
+                            savedPackage.availableFields[1]?.key || "projects_total",
+                          targetColNumber: null,
+                        },
+                      ])
+                    }
+                    style={{
+                      background: "var(--bg-deep)",
+                      color: "var(--accent-ink)",
+                      border: "1px solid var(--border-light)",
+                      padding: "7px 12px",
+                      borderRadius: "8px",
+                      fontSize: "12.5px",
+                      fontWeight: 600,
+                      cursor: "pointer",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: "5px",
+                      margin: 0,
+                    }}
                   >
-                    <input
-                      type="radio"
-                      name="control_rounding"
-                      checked={roundingMethod === opt.id}
-                      onChange={() => setRoundingMethod(opt.id as RoundingMode)}
-                      style={{ accentColor: "var(--primary)" }}
-                    />
-                    <span>{opt.label}</span>
-                  </label>
-                ))}
+                    <Plus size={14} strokeWidth={1.6} />
+                    <span>توصيل درجة إضافية بعمود آخر (اختياري)</span>
+                  </button>
+
+                  <div style={{ display: "flex", alignItems: "center", gap: "8px", fontSize: "12.5px" }}>
+                    <span style={{ color: "var(--text-secondary)" }}>عند وجود اسم غير مطابق:</span>
+                    <select
+                      value={unmatchedPolicy}
+                      onChange={(e) => setUnmatchedPolicy(e.target.value as any)}
+                      style={{
+                        padding: "6px 10px",
+                        background: "var(--bg-deep)",
+                        border: "1px solid var(--border-light)",
+                        borderRadius: "7px",
+                        color: "var(--text)",
+                        fontSize: "12px",
+                        margin: 0,
+                      }}
+                    >
+                      <option value="leave_unchanged">ترك خانته كما هي بدون تغيير (آمن — مُوصى به)</option>
+                      <option value="write_zero">كتابة صفر (0) في خانته</option>
+                    </select>
+                  </div>
+                </div>
               </div>
-            </div>
-          </div>
+            )}
+
+            {/* ================================================================
+                STEP 4: NAME MATCHING AUDIT & INTERACTIVE VERIFICATION
+               ================================================================ */}
+            {workbookData && activeSheet && nameColNumber && (
+              <div
+                style={{
+                  background: "var(--surface)",
+                  border: "1px solid var(--border)",
+                  borderRadius: "14px",
+                  padding: "18px",
+                }}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    flexWrap: "wrap",
+                    gap: "10px",
+                    marginBottom: "14px",
+                  }}
+                >
+                  <h2
+                    style={{
+                      margin: 0,
+                      fontSize: "15px",
+                      fontWeight: 700,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                    }}
+                  >
+                    <UserCheck size={17} strokeWidth={1.6} color="var(--success-ink)" />
+                    <span>4. مقارنة ومطابقة الأسماء ومراجعة الدرجات قبل التنزيل</span>
+                  </h2>
+
+                  {matchStats.pendingReviewCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={handleConfirmAllReviews}
+                      style={{
+                        background: "#d97706",
+                        color: "#ffffff",
+                        border: "1px solid #f59e0b",
+                        padding: "7px 12px",
+                        borderRadius: "8px",
+                        fontSize: "12.5px",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: "6px",
+                        margin: 0,
+                      }}
+                    >
+                      <Check size={14} strokeWidth={1.8} />
+                      <span>تأكيد جميع المقترحات الإملائية ({matchStats.pendingReviewCount})</span>
+                    </button>
+                  )}
+                </div>
+
+                {/* Matching KPI Summary Cards */}
+                <div
+                  className="tabular-nums"
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                    gap: "10px",
+                    marginBottom: "14px",
+                  }}
+                >
+                  <div
+                    onClick={() => setMatchFilter("all_students")}
+                    style={{
+                      background: "var(--bg-deep)",
+                      border:
+                        matchFilter === "all_students"
+                          ? "1.5px solid var(--primary)"
+                          : "1px solid var(--border)",
+                      borderRadius: "10px",
+                      padding: "12px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontSize: "11.5px", color: "var(--text-muted)" }}>
+                      إجمالي طلاب شيت الكنترول
+                    </div>
+                    <div style={{ fontSize: "21px", fontWeight: 700, marginTop: "4px" }}>
+                      {matchStats.totalControlStudents}
+                    </div>
+                  </div>
+
+                  <div
+                    onClick={() => setMatchFilter("confirmed")}
+                    style={{
+                      background: "rgba(16, 185, 129, 0.08)",
+                      border:
+                        matchFilter === "confirmed"
+                          ? "1.5px solid var(--success)"
+                          : "1px solid rgba(16, 185, 129, 0.28)",
+                      borderRadius: "10px",
+                      padding: "12px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontSize: "11.5px", color: "var(--success-ink)" }}>
+                      مطابقة مؤكدة وجاهزة للرصد
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "21px",
+                        fontWeight: 700,
+                        color: "var(--success-ink)",
+                        marginTop: "4px",
+                      }}
+                    >
+                      {matchStats.confirmedCount}
+                    </div>
+                  </div>
+
+                  <div
+                    onClick={() => setMatchFilter("needs_review")}
+                    style={{
+                      background: "rgba(245, 158, 11, 0.08)",
+                      border:
+                        matchFilter === "needs_review"
+                          ? "1.5px solid var(--warning)"
+                          : "1px solid rgba(245, 158, 11, 0.28)",
+                      borderRadius: "10px",
+                      padding: "12px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontSize: "11.5px", color: "var(--warning-ink)" }}>
+                      تشابه إملائي يحتاج تأكيد
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "21px",
+                        fontWeight: 700,
+                        color: "var(--warning-ink)",
+                        marginTop: "4px",
+                      }}
+                    >
+                      {matchStats.pendingReviewCount}
+                    </div>
+                  </div>
+
+                  <div
+                    onClick={() => setMatchFilter("unmatched")}
+                    style={{
+                      background: "rgba(239, 68, 68, 0.08)",
+                      border:
+                        matchFilter === "unmatched"
+                          ? "1.5px solid var(--error)"
+                          : "1px solid rgba(239, 68, 68, 0.28)",
+                      borderRadius: "10px",
+                      padding: "12px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ fontSize: "11.5px", color: "var(--error-ink)" }}>
+                      غير مطابق (يمكن ربطه يدوياً)
+                    </div>
+                    <div
+                      style={{
+                        fontSize: "21px",
+                        fontWeight: 700,
+                        color: "var(--error-ink)",
+                        marginTop: "4px",
+                      }}
+                    >
+                      {matchStats.unmatchedCount}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Reverse Check: Students in Saved Grades who did NOT appear in the uploaded Control Sheet */}
+                {matchStats.missingFromControlSheet.length > 0 && (
+                  <div
+                    style={{
+                      marginBottom: "14px",
+                      background: "rgba(56, 189, 248, 0.08)",
+                      border: "1px solid rgba(56, 189, 248, 0.28)",
+                      borderRadius: "10px",
+                      padding: "10px 14px",
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        flexWrap: "wrap",
+                        gap: "8px",
+                        fontSize: "12.5px",
+                      }}
+                    >
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: "6px", color: "var(--accent-ink)", fontWeight: 600 }}>
+                        <Info size={15} strokeWidth={1.6} />
+                        <span>
+                          ملاحظة: يوجد ({matchStats.missingFromControlSheet.length}) طالب في ملف درجات المنظومة غير موجودين في شيت الكنترول المرفوع حالياً.
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowMissingFromSheet(!showMissingFromSheet)}
+                        style={{
+                          background: "transparent",
+                          color: "var(--accent-ink)",
+                          border: "1px solid rgba(56, 189, 248, 0.35)",
+                          padding: "4px 10px",
+                          borderRadius: "6px",
+                          fontSize: "11.5px",
+                          cursor: "pointer",
+                          margin: 0,
+                        }}
+                      >
+                        {showMissingFromSheet ? "إخفاء الأسماء" : "عرض الأسماء"}
+                      </button>
+                    </div>
+
+                    {showMissingFromSheet && (
+                      <div
+                        className="tabular-nums"
+                        style={{
+                          marginTop: "10px",
+                          paddingTop: "8px",
+                          borderTop: "1px solid rgba(56, 189, 248, 0.2)",
+                          display: "flex",
+                          flexWrap: "wrap",
+                          gap: "6px",
+                          maxHeight: "130px",
+                          overflowY: "auto",
+                        }}
+                      >
+                        {matchStats.missingFromControlSheet.map((stu) => (
+                          <span
+                            key={stu.studentId}
+                            style={{
+                              fontSize: "11.5px",
+                              padding: "3px 8px",
+                              borderRadius: "6px",
+                              background: "var(--bg-deep)",
+                              border: "1px solid var(--border)",
+                            }}
+                          >
+                            {stu.fullName} (س{stu.section} — درجة: {stu.scores[primaryFieldKey] ?? 0})
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Search Input */}
+                <div style={{ position: "relative", marginBottom: "12px" }}>
+                  <Search
+                    size={15}
+                    strokeWidth={1.5}
+                    style={{
+                      position: "absolute",
+                      right: "11px",
+                      top: "50%",
+                      transform: "translateY(-50%)",
+                      color: "var(--text-muted)",
+                    }}
+                  />
+                  <input
+                    type="text"
+                    value={matchSearch}
+                    onChange={(e) => setMatchSearch(e.target.value)}
+                    placeholder="ابحث باسم الطالب في ملف الكنترول أو المنظومة..."
+                    style={{
+                      width: "100%",
+                      padding: "9px 34px 9px 12px",
+                      background: "var(--bg-deep)",
+                      border: "1px solid var(--border-light)",
+                      borderRadius: "8px",
+                      color: "var(--text)",
+                      fontSize: "13px",
+                      boxSizing: "border-box",
+                      margin: 0,
+                    }}
+                  />
+                </div>
+
+                {/* Interactive Matching Table */}
+                <div
+                  className="tabular-nums"
+                  style={{
+                    border: "1px solid var(--border)",
+                    borderRadius: "10px",
+                    overflowX: "auto",
+                    maxHeight: "460px",
+                    overflowY: "auto",
+                  }}
+                >
+                  <table
+                    style={{
+                      width: "100%",
+                      borderCollapse: "collapse",
+                      fontSize: "12.5px",
+                      minWidth: "740px",
+                    }}
+                  >
+                    <thead>
+                      <tr
+                        style={{
+                          background: "var(--bg-deep)",
+                          borderBottom: "1px solid var(--border)",
+                          position: "sticky",
+                          top: 0,
+                          zIndex: 2,
+                        }}
+                      >
+                        <th style={{ padding: "10px 8px", textAlign: "center", width: "62px" }}>
+                          صف الشيت
+                        </th>
+                        <th style={{ padding: "10px 10px", textAlign: "right", width: "32%" }}>
+                          الاسم في ملف الكنترول الأصلي
+                        </th>
+                        <th style={{ padding: "10px 10px", textAlign: "right", width: "36%" }}>
+                          الطالب المطابق من ملف الدرجات (إمكانية التعديل اليدوي)
+                        </th>
+                        <th style={{ padding: "10px 8px", textAlign: "center", width: "135px" }}>
+                          حالة المطابقة
+                        </th>
+                        <th
+                          style={{
+                            padding: "10px 10px",
+                            textAlign: "center",
+                            width: "110px",
+                            color: "var(--accent-ink)",
+                          }}
+                        >
+                          الدرجة للرصد
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {displayedMatchedRows.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={5}
+                            style={{
+                              padding: "24px",
+                              textAlign: "center",
+                              color: "var(--text-muted)",
+                            }}
+                          >
+                            لا توجد صفوف في هذا التصنيف.
+                          </td>
+                        </tr>
+                      ) : (
+                        displayedMatchedRows.map((row) => {
+                          const matchedStu = row.matchedStudentId
+                            ? studentMapById.get(row.matchedStudentId)
+                            : null;
+                          const isPendingReview =
+                            Boolean(row.matchedStudentId) &&
+                            row.status === "review" &&
+                            !row.reviewConfirmed;
+                          const isUnmatched = !row.matchedStudentId;
+
+                          const effectiveScore = matchedStu
+                            ? row.manualScoreOverrides?.[primaryFieldKey] ??
+                              matchedStu.scores[primaryFieldKey] ??
+                              0
+                            : "";
+
+                          return (
+                            <tr
+                              key={row.excelRowNumber}
+                              style={{
+                                borderBottom: "1px solid var(--border)",
+                                background: isUnmatched
+                                  ? "rgba(239, 68, 68, 0.05)"
+                                  : isPendingReview
+                                  ? "rgba(245, 158, 11, 0.06)"
+                                  : "transparent",
+                              }}
+                            >
+                              <td
+                                style={{
+                                  padding: "8px",
+                                  textAlign: "center",
+                                  color: "var(--text-muted)",
+                                  fontWeight: 600,
+                                }}
+                              >
+                                {row.excelRowNumber}
+                              </td>
+
+                              <td style={{ padding: "8px 10px", textAlign: "right", fontWeight: 600 }}>
+                                <div>{row.controlNameRaw}</div>
+                                {row.controlCodeRaw && (
+                                  <div style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                                    كود بالشيت: {row.controlCodeRaw}
+                                  </div>
+                                )}
+                              </td>
+
+                              <td style={{ padding: "8px 10px", textAlign: "right" }}>
+                                <select
+                                  value={row.matchedStudentId || ""}
+                                  onChange={(e) =>
+                                    handleManualAssignStudent(row.excelRowNumber, e.target.value)
+                                  }
+                                  style={{
+                                    width: "100%",
+                                    padding: "6px 8px",
+                                    background: "var(--bg-deep)",
+                                    border: isUnmatched
+                                      ? "1px solid rgba(239, 68, 68, 0.45)"
+                                      : isPendingReview
+                                      ? "1px solid rgba(245, 158, 11, 0.5)"
+                                      : "1px solid var(--border-light)",
+                                    borderRadius: "7px",
+                                    color: "var(--text)",
+                                    fontSize: "12px",
+                                    margin: 0,
+                                  }}
+                                >
+                                  <option value="">-- غير مربوط (اختر طالباً للربط اليدوي) --</option>
+                                  {savedPackage.students.map((s) => (
+                                    <option key={s.studentId} value={s.studentId}>
+                                      {s.fullName} (س{s.section} | درجة:{" "}
+                                      {s.scores[primaryFieldKey] ?? 0})
+                                    </option>
+                                  ))}
+                                </select>
+                              </td>
+
+                              <td style={{ padding: "8px", textAlign: "center" }}>
+                                {isUnmatched ? (
+                                  <span
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: "4px",
+                                      fontSize: "11px",
+                                      padding: "3px 8px",
+                                      borderRadius: "6px",
+                                      background: "rgba(239, 68, 68, 0.14)",
+                                      color: "var(--error-ink)",
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    <UserX size={12} strokeWidth={1.6} />
+                                    <span>غير مطابق</span>
+                                  </span>
+                                ) : isPendingReview ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConfirmSingleReview(row.excelRowNumber)}
+                                    style={{
+                                      background: "#d97706",
+                                      color: "#fff",
+                                      border: "none",
+                                      padding: "4px 9px",
+                                      borderRadius: "6px",
+                                      fontSize: "11px",
+                                      fontWeight: 600,
+                                      cursor: "pointer",
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: "4px",
+                                      margin: 0,
+                                    }}
+                                  >
+                                    <Check size={12} strokeWidth={1.8} />
+                                    <span>تأكيد المقترح</span>
+                                  </button>
+                                ) : (
+                                  <span
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: "4px",
+                                      fontSize: "11px",
+                                      padding: "3px 8px",
+                                      borderRadius: "6px",
+                                      background: "rgba(16, 185, 129, 0.14)",
+                                      color: "var(--success-ink)",
+                                      fontWeight: 600,
+                                    }}
+                                  >
+                                    <Check size={12} strokeWidth={1.8} />
+                                    <span>{row.status === "manual" ? "ربط يدوي" : "مطابق مؤكد"}</span>
+                                  </span>
+                                )}
+                              </td>
+
+                              <td style={{ padding: "8px 10px", textAlign: "center" }}>
+                                {matchedStu ? (
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    value={effectiveScore}
+                                    onChange={(e) =>
+                                      handleOverrideScore(
+                                        row.excelRowNumber,
+                                        primaryFieldKey,
+                                        e.target.value
+                                      )
+                                    }
+                                    title="يمكنك تعديل الدرجة يدوياً لهذا الطالب قبل التنزيل إن رغبت"
+                                    style={{
+                                      width: "74px",
+                                      padding: "5px 6px",
+                                      background: "var(--bg-deep)",
+                                      border: "1px solid var(--border-light)",
+                                      borderRadius: "6px",
+                                      color: "var(--accent-ink)",
+                                      fontWeight: 700,
+                                      fontSize: "13px",
+                                      textAlign: "center",
+                                      margin: 0,
+                                    }}
+                                  />
+                                ) : (
+                                  <span style={{ color: "var(--text-muted)" }}>
+                                    {unmatchedPolicy === "write_zero" ? "0" : "تُترك فارغة"}
+                                  </span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+
+            {/* ================================================================
+                STEP 5: DOWNLOAD POPULATED OFFICIAL CONTROL WORKBOOK
+               ================================================================ */}
+            {workbookData && activeSheet && nameColNumber && (
+              <div
+                style={{
+                  background: "var(--surface)",
+                  border: "1.5px solid rgba(16, 185, 129, 0.42)",
+                  borderRadius: "14px",
+                  padding: "20px",
+                }}
+              >
+                <div style={{ marginBottom: "14px" }}>
+                  <h2
+                    style={{
+                      margin: "0 0 4px 0",
+                      fontSize: "15.5px",
+                      fontWeight: 700,
+                      color: "var(--text)",
+                    }}
+                  >
+                    5. تنزيل ملف الكنترول الأصلي بعد رصد وإنزال الدرجات
+                  </h2>
+                  <p style={{ margin: 0, fontSize: "12.5px", color: "var(--text-secondary)" }}>
+                    سيتم كتابة درجة كل طالب في الخانة التي اخترتها داخل نفس ملف الكنترول الأصلي، مع الاحتفاظ الكامل بجميع الشعارات والترويسات والأعمدة ومعادلات الجمع التلقائية (<code>=SUM</code>) دون أي مساس بها.
+                  </p>
+                </div>
+
+                {downloadDoneInfo && (
+                  <div
+                    style={{
+                      marginBottom: "14px",
+                      padding: "12px 14px",
+                      borderRadius: "10px",
+                      background: "rgba(16, 185, 129, 0.14)",
+                      border: "1px solid rgba(16, 185, 129, 0.35)",
+                      color: "var(--success-ink)",
+                      fontSize: "13px",
+                      fontWeight: 600,
+                      display: "flex",
+                      alignItems: "center",
+                      gap: "8px",
+                    }}
+                  >
+                    <CheckCircle2 size={18} strokeWidth={1.6} />
+                    <span>{downloadDoneInfo}</span>
+                  </div>
+                )}
+
+                <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+                  <button
+                    type="button"
+                    onClick={handleDownloadInjectedControlSheet}
+                    disabled={downloadingControl}
+                    style={{
+                      width: "100%",
+                      background: "#059669",
+                      color: "#ffffff",
+                      border: "1px solid #10b981",
+                      padding: "15px 18px",
+                      borderRadius: "11px",
+                      fontSize: "15px",
+                      fontWeight: 700,
+                      cursor: downloadingControl ? "wait" : "pointer",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      gap: "9px",
+                      margin: 0,
+                    }}
+                  >
+                    <Download size={19} strokeWidth={1.8} />
+                    <span>
+                      {downloadingControl
+                        ? "جاري رصد الدرجات وتجهيز ملف الكنترول الأصلي..."
+                        : `تنزيل ملف الكنترول الأصلي مرصوداً بالدرجات (.xlsx)`}
+                    </span>
+                  </button>
+
+                  {/* Optional Matching Audit Sheet in Word & Excel */}
+                  <div
+                    style={{
+                      display: "grid",
+                      gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))",
+                      gap: "8px",
+                    }}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleExportMatchingAuditReport("word")}
+                      style={{
+                        background: "var(--bg-deep)",
+                        color: "var(--text)",
+                        border: "1px solid var(--border-light)",
+                        padding: "10px 12px",
+                        borderRadius: "9px",
+                        fontSize: "12.5px",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: "6px",
+                        margin: 0,
+                      }}
+                    >
+                      <FileText size={15} strokeWidth={1.5} color="#3b82f6" />
+                      <span>تحميل محضر مراجعة المطابقة (Word)</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => handleExportMatchingAuditReport("excel")}
+                      style={{
+                        background: "var(--bg-deep)",
+                        color: "var(--text)",
+                        border: "1px solid var(--border-light)",
+                        padding: "10px 12px",
+                        borderRadius: "9px",
+                        fontSize: "12.5px",
+                        fontWeight: 600,
+                        cursor: "pointer",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: "6px",
+                        margin: 0,
+                      }}
+                    >
+                      <FileSpreadsheet size={15} strokeWidth={1.5} color="#10b981" />
+                      <span>تحميل محضر مراجعة المطابقة (Excel)</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </>
         )}
       </div>
     </div>
