@@ -28,6 +28,7 @@ import {
   CheckCircle2,
   ClipboardCheck,
   ClipboardList,
+  Download,
   Eye,
   FileSpreadsheet,
   FileText,
@@ -123,6 +124,8 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
 
   // Tab 2 State
   const [selectedProjectId, setSelectedProjectId] = useState<string>("");
+  const [specificScoreInput, setSpecificScoreInput] = useState<string>("");
+  const [searchedSpecificScore, setSearchedSpecificScore] = useState<number | null>(null);
 
   // Tab 5 State (Grading Engine & Control Dispatch)
   const [attendancePoints, setAttendancePoints] = useState<number>(1);
@@ -1055,6 +1058,58 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
     await dispatchExport(format, `${course?.name || 'مقرر'}_درجات_${proj?.name || ''}`, "كشف رصد درجات مشروع", `المشروع: ${proj?.name || ''} | ${termInfo}`, tableHtml);
   };
 
+  const parseScoreInputValue = (raw: string): number | null => {
+    if (!raw) return null;
+    const arabicDigits = ["٠", "١", "٢", "٣", "٤", "٥", "٦", "٧", "٨", "٩"];
+    const persianDigits = ["۰", "۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹"];
+    let norm = raw.trim().replace(/[٫,]/g, ".");
+    for (let i = 0; i < 10; i++) {
+      norm = norm.split(arabicDigits[i]).join(String(i));
+      norm = norm.split(persianDigits[i]).join(String(i));
+    }
+    if (norm === "" || !/^-?\d+(\.\d+)?$/.test(norm)) return null;
+    const num = Number(norm);
+    return Number.isFinite(num) ? num : null;
+  };
+
+  const getStudentsWithSpecificScore = (targetScore: number) => {
+    const { effectiveStudents, projectEvals } = getSingleProjectStats();
+    return effectiveStudents.filter((s) => {
+      const ev = projectEvals.find((e) => String(e.student_id) === String(s.id));
+      if (!ev || ev.score === null || ev.score === undefined) return false;
+      return Math.abs((Number(ev.score) || 0) - targetScore) < 0.0001;
+    });
+  };
+
+  const printSingleProjectSpecificScore = async (
+    targetScore: number,
+    matchedList: any[],
+    format: "modal" | "word" | "excel" = "modal"
+  ) => {
+    const termInfo = await getTermAndWeekInfo();
+    const proj = projects.find((p) => p.id === selectedProjectId);
+
+    let tableRows = "";
+    matchedList.forEach((s, i) => {
+      tableRows += `<tr><td>${i + 1}</td><td>${s.student_code || "—"}</td><td style="text-align: right;">${formatStudentNameWithBadges(s)}</td><td>${getEffectiveSection(s)}</td><td><strong>${targetScore}</strong></td><td>${proj?.max_score || ""}</td></tr>`;
+    });
+
+    const tableHtml = `
+      <table>
+        <thead><tr><th style="width: 45px;">م</th><th style="width: 95px;">الكود</th><th>اسم الطالب</th><th style="width: 85px;">السكشن</th><th style="width: 85px;">الدرجة</th><th style="width: 85px;">العظمى</th></tr></thead>
+        <tbody>${tableRows}</tbody>
+      </table>
+    `;
+
+    await dispatchExport(
+      format,
+      `${course?.name || "مقرر"}_${proj?.name || "مشروع"}_درجة_${targetScore}`,
+      `كشف الطلاب الحاصلين على درجة (${targetScore})`,
+      `المشروع: ${proj?.name || ""} (من ${proj?.max_score || ""}) | إجمالي الطلاب: ${matchedList.length} طالب | ${termInfo}`,
+      tableHtml
+    );
+  };
+
   // --- Report 3: All Projects Summary ---
   const getAllProjectsStats = () => {
     const isSectionFiltered = selectedSections.length > 0 && selectedSections.length < availableSections.length;
@@ -1203,6 +1258,10 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
       }),
     [students, course]
   );
+
+  useEffect(() => {
+    setSearchedSpecificScore(null);
+  }, [selectedProjectId, selectedSections]);
 
   useEffect(() => {
     if (availableSections.length > 0 && selectedSections.length === 0) {
@@ -2272,6 +2331,154 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
                       </button>
                     </div>
                   </div>
+
+                  {/* استخراج وتحميل تقرير لطلاب درجة معينة */}
+                  {(() => {
+                    const parsedCandidate = parseScoreInputValue(specificScoreInput);
+                    const isResultMode = searchedSpecificScore !== null;
+                    const matchedForScore = isResultMode
+                      ? getStudentsWithSpecificScore(searchedSpecificScore)
+                      : [];
+                    const hasMatches = isResultMode && matchedForScore.length > 0;
+                    const projObj = projects.find((p) => p.id === selectedProjectId);
+
+                    const handleSmartScoreBtnClick = () => {
+                      if (!isResultMode) {
+                        if (parsedCandidate === null) return;
+                        setSearchedSpecificScore(parsedCandidate);
+                      } else if (hasMatches) {
+                        printSingleProjectSpecificScore(searchedSpecificScore, matchedForScore, "modal");
+                      }
+                    };
+
+                    return (
+                      <div
+                        style={{
+                          marginTop: "14px",
+                          paddingTop: "14px",
+                          borderTop: "1px solid var(--border)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          flexWrap: "wrap",
+                          gap: "10px",
+                        }}
+                      >
+                        <label
+                          htmlFor="specific-project-score-input"
+                          style={{
+                            fontSize: "13px",
+                            fontWeight: 600,
+                            color: "var(--text)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: "2px",
+                          }}
+                        >
+                          <span>تحميل تقرير لطلاب درجة معينة:</span>
+                          <span style={{ fontSize: "11.5px", fontWeight: 400, color: "var(--text-muted)" }}>
+                            اكتب الدرجة ثم اضغط بحث لعرض العدد، واضغط مرة أخرى لتحميل الكشف
+                          </span>
+                        </label>
+
+                        <div style={{ display: "flex", alignItems: "center", gap: "8px", flex: "1 1 240px", justifyContent: "flex-end" }}>
+                          <input
+                            id="specific-project-score-input"
+                            type="text"
+                            inputMode="decimal"
+                            value={specificScoreInput}
+                            onChange={(e) => {
+                              setSpecificScoreInput(e.target.value);
+                              if (searchedSpecificScore !== null) {
+                                setSearchedSpecificScore(null);
+                              }
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                handleSmartScoreBtnClick();
+                              }
+                            }}
+                            placeholder={projObj?.max_score ? `الدرجة (${projObj.max_score})` : "الدرجة"}
+                            className="tabular-nums"
+                            style={{
+                              width: "96px",
+                              padding: "9px 10px",
+                              background: "var(--bg-deep)",
+                              border: "1px solid var(--border-light)",
+                              borderRadius: "8px",
+                              color: "var(--text)",
+                              fontSize: "14px",
+                              fontWeight: 600,
+                              textAlign: "center",
+                              outline: "none",
+                              margin: 0,
+                            }}
+                          />
+
+                          <button
+                            type="button"
+                            onClick={handleSmartScoreBtnClick}
+                            disabled={(!isResultMode && parsedCandidate === null) || (isResultMode && !hasMatches)}
+                            className="tabular-nums"
+                            style={{
+                              minWidth: "155px",
+                              padding: "9px 14px",
+                              borderRadius: "8px",
+                              fontSize: "13px",
+                              fontWeight: 600,
+                              cursor:
+                                (!isResultMode && parsedCandidate === null) ||
+                                (isResultMode && !hasMatches)
+                                  ? "not-allowed"
+                                  : "pointer",
+                              background: !isResultMode
+                                ? parsedCandidate !== null
+                                  ? "var(--primary)"
+                                  : "var(--bg-deep)"
+                                : hasMatches
+                                ? "#059669"
+                                : "var(--bg-deep)",
+                              color: !isResultMode
+                                ? parsedCandidate !== null
+                                  ? "#ffffff"
+                                  : "var(--text-muted)"
+                                : hasMatches
+                                ? "#ffffff"
+                                : "var(--warning-ink)",
+                              border: !isResultMode
+                                ? parsedCandidate !== null
+                                  ? "1px solid var(--primary)"
+                                  : "1px solid var(--border-light)"
+                                : hasMatches
+                                ? "1px solid #10b981"
+                                : "1px solid rgba(245, 158, 11, 0.35)",
+                              display: "inline-flex",
+                              alignItems: "center",
+                              justifyContent: "center",
+                              gap: "6px",
+                              transition: "background 0.15s ease, border-color 0.15s ease",
+                              margin: 0,
+                            }}
+                          >
+                            {!isResultMode ? (
+                              <>
+                                <Search size={14} strokeWidth={1.6} />
+                                <span>بحث</span>
+                              </>
+                            ) : hasMatches ? (
+                              <>
+                                <Download size={14} strokeWidth={1.7} />
+                                <span>تحميل التقرير ({matchedForScore.length} طالب)</span>
+                              </>
+                            ) : (
+                              <span>لا يوجد طلاب (0 طالب)</span>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               );
             })()}
