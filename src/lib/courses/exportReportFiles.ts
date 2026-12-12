@@ -80,6 +80,11 @@ function normalizeArgb(cssColor?: string | null, fallback = "FFFFFFFF"): string 
   return fallback;
 }
 
+function normalizeHex6(cssColor?: string | null, fallback = "FFFFFF"): string {
+  const argb = normalizeArgb(cssColor, "FF" + fallback.replace(/^#/, "").toUpperCase());
+  return argb.length === 8 ? argb.slice(2) : fallback.toUpperCase();
+}
+
 function extractInlineStyleProp(styleStr: string, prop: string): string | null {
   if (!styleStr) return null;
   const regex = new RegExp(`(?:^|;)\\s*${prop}\\s*:\\s*([^;!]+)`, "i");
@@ -88,9 +93,9 @@ function extractInlineStyleProp(styleStr: string, prop: string): string | null {
 }
 
 /**
- * تصدير رسمي بصيغة Word (.doc متوافق 100% مع Microsoft Word للطباعة والتعديل المباشر بصفحة A4 وRTL)
+ * تصدير رسمي بصيغة Word حقيقية (.docx OOXML) متوافقة 100% مع جميع إصدارات Microsoft Word والموبايل وWPS بدون أي رسائل خطأ
  */
-export function downloadWordFromHtml(
+export async function downloadWordFromHtml(
   filename: string,
   courseName: string,
   title: string,
@@ -98,93 +103,474 @@ export function downloadWordFromHtml(
   tableHtml: string,
   instructorName: string = "........................",
   orientation: "portrait" | "landscape" = "portrait",
-  customLayout: boolean = false
+  _customLayout: boolean = false
 ) {
   if (typeof window === "undefined") return;
 
+  const docx = await import("docx");
+  const {
+    AlignmentType,
+    BorderStyle,
+    Document,
+    Packer,
+    PageOrientation,
+    Paragraph,
+    ShadingType,
+    Table,
+    TableCell,
+    TableLayoutType,
+    TableRow,
+    TextRun,
+    VerticalAlign,
+    WidthType,
+  } = docx;
+
   const isLandscape = orientation === "landscape";
-  const pageSize = isLandscape ? "29.7cm 21.0cm" : "21.0cm 29.7cm";
-  const printableInner = generatePrintableHtml(
-    courseName,
-    title,
-    subtitle,
-    tableHtml,
-    instructorName,
-    true,
-    orientation,
-    customLayout
-  );
+  const parser = new DOMParser();
+  const parsedDom = parser.parseFromString(`<div id="root">${tableHtml}</div>`, "text/html");
+  const rootEl = parsedDom.getElementById("root")!;
 
-  // Extract body & style for clean Word Section1 XML page layout
-  const bodyMatch = printableInner.match(/<body[^>]*>([\s\S]*?)<\/body>/i);
-  const styleMatch = printableInner.match(/<style[^>]*>([\s\S]*?)<\/style>/i);
-  const bodyContent = bodyMatch ? bodyMatch[1] : tableHtml;
-  const baseStyles = styleMatch ? styleMatch[1] : "";
+  const noBorder = { style: BorderStyle.NONE, size: 0, color: "FFFFFF" };
 
-  const wordDoc = `<html xmlns:o="urn:schemas-microsoft-com:office:office"
-xmlns:w="urn:schemas-microsoft-com:office:word"
-xmlns="http://www.w3.org/TR/REC-html40" dir="rtl" lang="ar">
-<head>
-<meta charset="utf-8" />
-<title>${title}${courseName ? " - " + courseName : ""}</title>
-<!--[if gte mso 9]>
-<xml>
-  <w:WordDocument>
-    <w:View>Print</w:View>
-    <w:Zoom>100</w:Zoom>
-    <w:DoNotOptimizeForBrowser/>
-  </w:WordDocument>
-</xml>
-<![endif]-->
-<style>
-  @page WordSection1 {
-    size: ${pageSize};
-    mso-page-orientation: ${orientation};
-    margin: 1.0cm 1.0cm 1.0cm 1.0cm;
-  }
-  div.WordSection1 {
-    page: WordSection1;
-    direction: rtl;
-  }
-  body {
-    font-family: 'Cairo', 'Segoe UI', Tahoma, Arial, sans-serif;
-    direction: rtl;
-    text-align: right;
-    color: #000000;
-    background: #ffffff;
-  }
-  table {
-    border-collapse: collapse;
-    width: 100%;
-    direction: rtl;
-    mso-table-dir: bidi;
-  }
-  th, td {
-    border: 1pt solid #000000;
-    padding: 5pt 4pt;
-    font-family: 'Cairo', 'Segoe UI', Tahoma, Arial, sans-serif;
-    font-size: 10.5pt;
-    text-align: center;
-    vertical-align: middle;
-  }
-  th {
-    background-color: #e2e8f0;
-    font-weight: bold;
-  }
-  ${baseStyles}
-</style>
-</head>
-<body dir="rtl">
-  <div class="WordSection1" dir="rtl">
-    ${bodyContent}
-  </div>
-</body>
-</html>`;
+  const sanitizeXmlText = (str: string): string =>
+    (str || "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFE\uFFFF]/g, "");
 
-  const blob = new Blob(["\uFEFF", wordDoc], {
-    type: "application/msword;charset=utf-8",
+  const makeRtlParagraph = (
+    lines: string[],
+    opts: {
+      align?: "right" | "center" | "left";
+      bold?: boolean;
+      colorHex?: string;
+      fontSizeHalfPt?: number;
+      spaceAfter?: number;
+      spaceBefore?: number;
+    } = {}
+  ) => {
+    const cleanLines = (lines.length > 0 ? lines : [""]).map(sanitizeXmlText);
+    const jc =
+      opts.align === "right"
+        ? AlignmentType.START
+        : opts.align === "left"
+        ? AlignmentType.END
+        : AlignmentType.CENTER;
+
+    return cleanLines.map(
+      (lineText, idx) =>
+        new Paragraph({
+          bidirectional: true,
+          alignment: jc,
+          spacing: {
+            before: idx === 0 ? opts.spaceBefore ?? 20 : 10,
+            after: idx === cleanLines.length - 1 ? opts.spaceAfter ?? 20 : 10,
+            line: 260,
+          },
+          children: [
+            new TextRun({
+              text: lineText,
+              font: "Cairo",
+              size: opts.fontSizeHalfPt ?? 20,
+              bold: Boolean(opts.bold),
+              color: opts.colorHex || "0F172A",
+              rightToLeft: true,
+            }),
+          ],
+        })
+    );
+  };
+
+  const buildUniversityHeaderTable = (secBadgeText?: string) => {
+    const bottomBorder = { style: BorderStyle.SINGLE, size: 12, color: "0F172A" };
+    const cellBorders = {
+      top: noBorder,
+      left: noBorder,
+      right: noBorder,
+      bottom: bottomBorder,
+    };
+
+    const centerLines: any[] = [
+      ...makeRtlParagraph([title || "تقرير أكاديمي"], {
+        align: "center",
+        bold: true,
+        fontSizeHalfPt: 28,
+        colorHex: "0F172A",
+        spaceAfter: 30,
+      }),
+    ];
+
+    if (courseName) {
+      centerLines.push(
+        ...makeRtlParagraph([`المقرر: ${courseName}`], {
+          align: "center",
+          bold: true,
+          fontSizeHalfPt: 21,
+          colorHex: "1E293B",
+          spaceAfter: 20,
+        })
+      );
+    }
+
+    const effectiveSub = [secBadgeText, subtitle].filter(Boolean).join(" | ");
+    if (effectiveSub) {
+      centerLines.push(
+        ...makeRtlParagraph([effectiveSub], {
+          align: "center",
+          bold: Boolean(secBadgeText),
+          fontSizeHalfPt: 18,
+          colorHex: "334155",
+          spaceAfter: 30,
+        })
+      );
+    }
+
+    return new Table({
+      visuallyRightToLeft: true,
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      layout: TableLayoutType.FIXED,
+      rows: [
+        new TableRow({
+          cantSplit: true,
+          children: [
+            new TableCell({
+              width: { size: 27, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.TOP,
+              borders: cellBorders,
+              shading: { type: ShadingType.CLEAR, fill: "F8FAFC", color: "auto" },
+              margins: { top: 80, bottom: 100, left: 80, right: 80 },
+              children: makeRtlParagraph(
+                ["جامعة قنا", "كلية التربية النوعية", "قسم التربية الفنية"],
+                { align: "right", bold: true, fontSizeHalfPt: 20, colorHex: "0F172A" }
+              ),
+            }),
+            new TableCell({
+              width: { size: 46, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.CENTER,
+              borders: cellBorders,
+              shading: { type: ShadingType.CLEAR, fill: "F8FAFC", color: "auto" },
+              margins: { top: 80, bottom: 100, left: 80, right: 80 },
+              children: centerLines,
+            }),
+            new TableCell({
+              width: { size: 27, type: WidthType.PERCENTAGE },
+              verticalAlign: VerticalAlign.TOP,
+              borders: cellBorders,
+              shading: { type: ShadingType.CLEAR, fill: "F8FAFC", color: "auto" },
+              margins: { top: 80, bottom: 100, left: 80, right: 80 },
+              children: makeRtlParagraph(
+                [
+                  `أستاذ المقرر: ${instructorName}`,
+                  `تاريخ الاستخراج: ${new Date().toLocaleDateString("ar-EG")}`,
+                ],
+                { align: "left", bold: true, fontSizeHalfPt: 19, colorHex: "1E293B" }
+              ),
+            }),
+          ],
+        }),
+      ],
+    });
+  };
+
+  const buildSignatureFooterTable = () => {
+    const emptyBorders = { top: noBorder, bottom: noBorder, left: noBorder, right: noBorder };
+    return new Table({
+      visuallyRightToLeft: true,
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      layout: TableLayoutType.FIXED,
+      rows: [
+        new TableRow({
+          cantSplit: true,
+          children: [
+            new TableCell({
+              width: { size: 33, type: WidthType.PERCENTAGE },
+              borders: emptyBorders,
+              margins: { top: 140, bottom: 40, left: 40, right: 40 },
+              children: makeRtlParagraph(["توقيع أستاذ المقرر: ..........................."], {
+                align: "center",
+                bold: true,
+                fontSizeHalfPt: 19,
+                colorHex: "1E293B",
+              }),
+            }),
+            new TableCell({
+              width: { size: 34, type: WidthType.PERCENTAGE },
+              borders: emptyBorders,
+              margins: { top: 140, bottom: 40, left: 40, right: 40 },
+              children: makeRtlParagraph(["رئيس الكنترول / رئيس القسم: ..........................."], {
+                align: "center",
+                bold: true,
+                fontSizeHalfPt: 19,
+                colorHex: "1E293B",
+              }),
+            }),
+            new TableCell({
+              width: { size: 33, type: WidthType.PERCENTAGE },
+              borders: emptyBorders,
+              margins: { top: 140, bottom: 40, left: 40, right: 40 },
+              children: makeRtlParagraph(["يعتمد، عميد الكلية: ..........................."], {
+                align: "center",
+                bold: true,
+                fontSizeHalfPt: 19,
+                colorHex: "1E293B",
+              }),
+            }),
+          ],
+        }),
+      ],
+    });
+  };
+
+  const buildWordTableFromHtmlTable = (tableEl: HTMLTableElement) => {
+    const trList = Array.from(tableEl.querySelectorAll("tr"));
+    let maxCols = 1;
+    trList.forEach((tr) => {
+      let c = 0;
+      Array.from(tr.children).forEach((cell) => {
+        c += parseInt(cell.getAttribute("colspan") || "1", 10) || 1;
+      });
+      if (c > maxCols) maxCols = c;
+    });
+
+    const isVeryWide = maxCols >= 13;
+    const isMediumWide = maxCols >= 9 && maxCols < 13;
+    const baseDataFont = isVeryWide ? 15 : isMediumWide ? 18 : 20;
+    const baseHeadFont = isVeryWide ? 16 : isMediumWide ? 18 : 21;
+    const cellPadV = isVeryWide ? 35 : isMediumWide ? 50 : 70;
+    const cellPadH = isVeryWide ? 28 : isMediumWide ? 45 : 65;
+
+    const wordRows: any[] = [];
+    let bodyRowIndex = 0;
+
+    trList.forEach((tr) => {
+      const cells = Array.from(tr.children) as HTMLElement[];
+      if (cells.length === 0) return;
+
+      const inThead =
+        Boolean(tr.closest("thead")) ||
+        cells.every((c) => c.tagName.toLowerCase() === "th");
+      const isSecBanner = tr.classList.contains("sec-header-row");
+      if (!inThead && !isSecBanner) bodyRowIndex++;
+
+      const trStyle = tr.getAttribute("style") || "";
+
+      const rowCells = cells.map((cell) => {
+        const colspan = parseInt(cell.getAttribute("colspan") || "1", 10) || 1;
+        const isTh = cell.tagName.toLowerCase() === "th" || inThead;
+
+        const clone = cell.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+        clone.querySelectorAll("div").forEach((d, idx) => {
+          if (idx > 0) d.prepend("\n");
+        });
+
+        // Clean decorative symbols that might render as boxes in older desktop fonts
+        const rawText = (clone.textContent || "")
+          .replace(/🔰/g, "• ")
+          .replace(/[ \t]+/g, " ")
+          .replace(/\n\s+/g, "\n")
+          .replace(/\s+\n/g, "\n")
+          .trim();
+
+        const lines = rawText.split("\n").filter(Boolean);
+        const styleAttr = cell.getAttribute("style") || "";
+
+        const bgCss =
+          extractInlineStyleProp(styleAttr, "background-color") ||
+          extractInlineStyleProp(styleAttr, "background") ||
+          extractInlineStyleProp(trStyle, "background-color");
+        const fgCss = extractInlineStyleProp(styleAttr, "color");
+        const alignCss = extractInlineStyleProp(styleAttr, "text-align");
+
+        const fillHex = isTh
+          ? "1E293B"
+          : isSecBanner
+          ? "0F172A"
+          : bgCss
+          ? normalizeHex6(bgCss, "FFFFFF")
+          : bodyRowIndex % 2 === 0
+          ? "F8FAFC"
+          : "FFFFFF";
+
+        const textHex =
+          isTh || isSecBanner
+            ? "FFFFFF"
+            : fgCss
+            ? normalizeHex6(fgCss, "0F172A")
+            : "0F172A";
+
+        const isBold =
+          isTh ||
+          isSecBanner ||
+          Boolean(cell.querySelector("strong, b")) ||
+          /font-weight\s*:\s*(bold|[6-9]00)/i.test(styleAttr);
+
+        const cellBorderColor = isTh || isSecBanner ? "0F172A" : "475569";
+        const cellBorderSize = isTh || isSecBanner ? 8 : 5;
+        const bSpec = {
+          style: BorderStyle.SINGLE,
+          size: cellBorderSize,
+          color: cellBorderColor,
+        };
+
+        const cellAlign: "right" | "center" | "left" =
+          alignCss === "right" || isSecBanner
+            ? "right"
+            : alignCss === "left"
+            ? "left"
+            : "center";
+
+        return new TableCell({
+          columnSpan: colspan > 1 ? colspan : undefined,
+          verticalAlign: VerticalAlign.CENTER,
+          shading: {
+            type: ShadingType.CLEAR,
+            fill: fillHex,
+            color: "auto",
+          },
+          borders: {
+            top: bSpec,
+            bottom: bSpec,
+            left: bSpec,
+            right: bSpec,
+          },
+          margins: {
+            top: cellPadV,
+            bottom: cellPadV,
+            left: cellPadH,
+            right: cellPadH,
+          },
+          children: makeRtlParagraph(lines.length > 0 ? lines : [""], {
+            align: cellAlign,
+            bold: isBold,
+            colorHex: textHex,
+            fontSizeHalfPt: isTh ? baseHeadFont : baseDataFont,
+            spaceBefore: 10,
+            spaceAfter: 10,
+          }),
+        });
+      });
+
+      wordRows.push(
+        new TableRow({
+          tableHeader: inThead,
+          cantSplit: true,
+          children: rowCells,
+        })
+      );
+    });
+
+    if (wordRows.length === 0) {
+      wordRows.push(
+        new TableRow({
+          children: [
+            new TableCell({
+              children: makeRtlParagraph(["لا توجد بيانات مسجلة"], { align: "center" }),
+            }),
+          ],
+        })
+      );
+    }
+
+    return new Table({
+      visuallyRightToLeft: true,
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      rows: wordRows,
+    });
+  };
+
+  const sectionPageProps = {
+    page: {
+      size: {
+        orientation: isLandscape ? PageOrientation.LANDSCAPE : PageOrientation.PORTRAIT,
+      },
+      margin: {
+        top: 567, // 1 cm
+        bottom: 567,
+        left: 567,
+        right: 567,
+      },
+    },
+  };
+
+  const spacerParagraph = () =>
+    new Paragraph({
+      bidirectional: true,
+      spacing: { before: 60, after: 60 },
+      children: [],
+    });
+
+  // Check if HTML uses multi-sheet .section-sheet blocks (Per-Section Detailed Attendance)
+  const sectionSheets = Array.from(rootEl.querySelectorAll(".section-sheet"));
+  const docSections: any[] = [];
+
+  if (sectionSheets.length > 0) {
+    sectionSheets.forEach((secEl) => {
+      const tbl = secEl.querySelector("table");
+      if (!tbl) return;
+      const badgeText = secEl.querySelector(".report-header span")?.textContent?.trim() || "";
+      docSections.push({
+        properties: sectionPageProps,
+        children: [
+          buildUniversityHeaderTable(badgeText),
+          spacerParagraph(),
+          buildWordTableFromHtmlTable(tbl),
+          buildSignatureFooterTable(),
+        ],
+      });
+    });
+  } else {
+    const innerTables = Array.from(rootEl.querySelectorAll("table")).filter(
+      (t) => !t.classList.contains("master-table")
+    );
+    const tablesToRender =
+      innerTables.length > 0 ? innerTables : Array.from(rootEl.querySelectorAll("table"));
+
+    const children: any[] = [buildUniversityHeaderTable(), spacerParagraph()];
+
+    if (tablesToRender.length > 1) {
+      // Multi-table report (e.g. AdminDashboard per-section student code tables with <h3> headings)
+      tablesToRender.forEach((tbl, idx) => {
+        const parentHeading = tbl.parentElement?.querySelector("h2, h3, h4")?.textContent?.trim();
+        if (parentHeading) {
+          children.push(
+            ...makeRtlParagraph([parentHeading], {
+              align: "right",
+              bold: true,
+              fontSizeHalfPt: 23,
+              colorHex: "0F172A",
+              spaceBefore: idx > 0 ? 180 : 40,
+              spaceAfter: 60,
+            })
+          );
+        } else if (idx > 0) {
+          children.push(spacerParagraph());
+        }
+        children.push(buildWordTableFromHtmlTable(tbl));
+      });
+    } else if (tablesToRender.length === 1) {
+      children.push(buildWordTableFromHtmlTable(tablesToRender[0]));
+    } else {
+      const fallbackText = (rootEl.textContent || "لا توجد بيانات").trim();
+      children.push(...makeRtlParagraph([fallbackText], { align: "center" }));
+    }
+
+    children.push(buildSignatureFooterTable());
+
+    docSections.push({
+      properties: sectionPageProps,
+      children,
+    });
+  }
+
+  const wordDocument = new Document({
+    creator: "منظومة قسم التربية الفنية - جامعة قنا",
+    title: sanitizeXmlText(`${title}${courseName ? " - " + courseName : ""}`),
+    sections: docSections,
   });
-  triggerBlobDownload(blob, sanitizeFileName(filename, "doc"));
+
+  const rawBlob = await Packer.toBlob(wordDocument);
+  const docxBlob = new Blob([rawBlob], {
+    type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  });
+  triggerBlobDownload(docxBlob, sanitizeFileName(filename, "docx"));
 }
 
 /**

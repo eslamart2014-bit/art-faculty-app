@@ -477,7 +477,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
     customLayout: boolean = false
   ) => {
     if (format === "word") {
-      downloadWordFromHtml(
+      await downloadWordFromHtml(
         filename,
         course?.name || "",
         title,

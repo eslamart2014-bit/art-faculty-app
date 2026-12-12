@@ -177,7 +177,7 @@ export const downloadPdf = async (
 
     const btnWord = makeOptionBtn(
       "تحميل Word",
-      "DOC",
+      "DOCX",
       "#1d4ed8",
       "#3b82f6",
       "#ffffff",
@@ -257,9 +257,13 @@ export const downloadPdf = async (
     };
     btnCancel.onclick = cleanup;
 
-    btnWord.onclick = () => {
+    btnWord.onclick = async () => {
+      const origHtml = btnWord.innerHTML;
+      btnWord.innerText = "جاري تجهيز Word...";
+      setAllDisabled(true);
+      btnWord.style.opacity = "0.75";
       try {
-        downloadWordFromHtml(
+        await downloadWordFromHtml(
           filename,
           courseName,
           title,
@@ -271,6 +275,7 @@ export const downloadPdf = async (
         );
       } catch (e) {
         console.error("Word generation failed:", e);
+        btnWord.innerHTML = origHtml;
         alert("حدث خطأ أثناء إنشاء ملف Word");
       }
       cleanup();

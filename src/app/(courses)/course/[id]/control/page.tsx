@@ -539,7 +539,7 @@ export default function ControlPage({ params }: { params: Promise<{ id: string }
               .join("")}</tr>`
         )
         .join("")}</tbody>`;
-      downloadWordFromHtml(
+      await downloadWordFromHtml(
         filename,
         savedPackage.courseName,
         title,
@@ -617,7 +617,7 @@ export default function ControlPage({ params }: { params: Promise<{ id: string }
               .join("")}</tr>`
         )
         .join("")}</tbody>`;
-      downloadWordFromHtml(
+      await downloadWordFromHtml(
         filename,
         savedPackage.courseName,
         title,

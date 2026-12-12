@@ -529,7 +529,7 @@ export default function AdminDashboard({ activeModal, onClose }: AdminDashboardP
         `;
       });
 
-      downloadWordFromHtml(
+      await downloadWordFromHtml(
         `أكواد_الفرقة_${exportYear.replace(/\s+/g, "_")}`,
         "",
         "كشف أكواد الطلاب",
