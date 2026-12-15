@@ -1,6 +1,7 @@
 import { isAndroidAppRequest } from '@/lib/auth/deviceFingerprint';
 import { NextResponse } from 'next/server';
 import { supabaseAdmin } from '@/lib/core/supabase';
+import { formatLocalDateKey, resolveOfficialTermBounds } from '@/lib/core/termHelper';
 import { formatStudentCode, getStudentCodeVariants } from '@/lib/students/codeHelper';
 import { localStore } from '@/lib/students/localFallbackStore';
 import { lockerStore } from '@/lib/lockers/lockerStore';
@@ -149,7 +150,7 @@ export async function GET(request: Request) {
         .or(`student_code.eq.${student.student_code},student_code.eq.${cleanCode}`),
       supabaseAdmin
         .from('courses')
-        .select('id, name, academic_year, sections, course_type, custom_week_names, teacher_id, shared_with, excluded_students, makeup_students, student_section_overrides'),
+        .select('id, name, created_at, academic_year, sections, course_type, custom_week_names, teacher_id, shared_with, excluded_students, makeup_students, student_section_overrides'),
       supabaseAdmin
         .from('system_settings')
         .select('term1_start, term2_start, term1_end, term2_end, telegram_config')
@@ -157,25 +158,8 @@ export async function GET(request: Request) {
         .maybeSingle()
     ]);
 
-    let currentWeekNumber = 1;
-    if (sysSettings) {
-      const today = new Date();
-      // Ensure we only use date part for accurate diffs
-      today.setHours(0, 0, 0, 0);
-      const parseDateOnly = (dStr: string) => {
-        const parts = dStr.split('-');
-        return new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]), 0, 0, 0);
-      };
-      const t1s = sysSettings.term1_start ? parseDateOnly(sysSettings.term1_start) : null;
-      const t2s = sysSettings.term2_start ? parseDateOnly(sysSettings.term2_start) : null;
-      const t2e = sysSettings.term2_end ? parseDateOnly(sysSettings.term2_end) : null;
-
-      if (t2s && today >= t2s && (!t2e || today <= t2e)) {
-        currentWeekNumber = Math.floor((today.getTime() - t2s.getTime()) / (1000 * 60 * 60 * 24) / 7) + 1;
-      } else if (t1s && today >= t1s) {
-        currentWeekNumber = Math.floor((today.getTime() - t1s.getTime()) / (1000 * 60 * 60 * 24) / 7) + 1;
-      }
-    }
+    const defaultTermBounds = resolveOfficialTermBounds(sysSettings, null);
+    let currentWeekNumber = defaultTermBounds.officialElapsedWeeks;
 
     // معالجة أعمال ومشاريع الطالب المرفوعة عبر البوابة
     let studentSubmissions: any[] = [];
@@ -340,23 +324,44 @@ export async function GET(request: Request) {
       }
     }
 
-    // 6. تجميع الحضور لكل مقرر مع تنسيق التواريخ التفصيلية وبيانات أستاذ المقرر
+    // 6. تجميع الحضور لكل مقرر مع تنسيق التواريخ التفصيلية وبيانات أستاذ المقرر (مقيدة بتاريخ نهاية الترم الرسمي)
     const attendanceByCourse = matchedCourses.map((course: any) => {
-      const records = safeAttendanceRecords.filter((r: any) => r.course_id === course.id);
+      const courseBounds = resolveOfficialTermBounds(sysSettings, course.created_at);
+      const lastWeekEnd = new Date(courseBounds.effectiveLastWeekSaturday);
+      lastWeekEnd.setDate(lastWeekEnd.getDate() + 6);
+      const maxOfficialDateStr = courseBounds.termEnd ? formatLocalDateKey(lastWeekEnd) : null;
+      const minOfficialDateStr = courseBounds.termStartStr;
+
+      const isWithinOfficialTerm = (dStr?: string) => {
+        if (!dStr) return false;
+        const clean = String(dStr).slice(0, 10);
+        if (clean < minOfficialDateStr) return false;
+        if (maxOfficialDateStr && clean > maxOfficialDateStr) return false;
+        return true;
+      };
+
+      const records = safeAttendanceRecords.filter(
+        (r: any) => r.course_id === course.id && isWithinOfficialTerm(r.date)
+      );
       const attended = records.filter((r: any) => r.status === 'حاضر').length;
       const excused = records.filter((r: any) => r.status === 'إذن' || r.status === 'عذر' || r.status === 'غياب بعذر').length;
       
-      const total = currentWeekNumber;
+      const total = courseBounds.officialElapsedWeeks;
       let absent = total - attended - excused;
       if (absent < 0) absent = 0;
       
       const rate = total > 0 ? Math.round((attended / total) * 100) : 100;
       
-      const warningLimit = course.warning_limit || course.custom_week_names?.warning_limit || 3;
-      const hasWarning = absent >= warningLimit;
+      const warningLimit = Number(
+        course.warning_limit ||
+        course.custom_week_names?.__absence_limit__ ||
+        course.custom_week_names?.warning_limit ||
+        3
+      );
+      const hasWarning = total > 0 && absent >= warningLimit;
 
       const sortedRecords = [...records].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-      const allDates = Array.from(courseDatesMap.get(course.id) || []);
+      const allDates = Array.from(courseDatesMap.get(course.id) || []).filter((d) => isWithinOfficialTerm(d));
       const presentDates = new Set(records.map((r: any) => r.date));
       const absentDates = allDates.filter(d => !presentDates.has(d)).sort((a, b) => new Date(b).getTime() - new Date(a).getTime());
 
@@ -397,6 +402,8 @@ export async function GET(request: Request) {
       };
     });
 
+    const globalShowScores = sysSettings?.telegram_config?.show_project_scores_to_students !== false;
+
     // 7. دمج المقررات بالمشاريع المعتمدة والمعيدين والمدرسين
     const projectsByCourse = matchedCourses.map((course: any) => {
       const evals = safeTeacherEvals.filter((e: any) => e.course_id === course.id);
@@ -413,7 +420,7 @@ export async function GET(request: Request) {
           const pTitle = (proj.title || proj.name || 'مشروع فني').trim();
           const pScore = proj.max_score || proj.maxScore || 10;
           const portalEnabled = proj.portal_enabled !== false && proj.is_active !== false;
-          const showScore = proj.show_score !== false;
+          const showScore = globalShowScores && proj.show_score !== false;
           const cameraMode = proj.camera_mode || '2d';
           const requiredPhotos = proj.required_photos || (cameraMode === '3d' ? 2 : 1);
           const submissionDeadline = proj.submission_deadline || proj.end_date || null;
@@ -443,35 +450,43 @@ export async function GET(request: Request) {
           );
           const hasStage2Image = hasValidImage && subImgList.some((img: any) => typeof img === 'object' && img?.stage === 'stage2');
 
-          // شرط أساسي لظهور الدرجة عندما يكون استقبال الصور مفعّلاً للمشروع (portalEnabled):
-          // إذا لم يكن استقبال الصور مفعّلاً (تقييم حضوري بالـ QR كما في مقرر التصميم)، تظهر الدرجة مباشرة.
-          // أما إذا فعّل الأستاذ استقبال الصور، فيُشترط رفع الصورة لإظهار الدرجة.
-          const uploadSatisfiedForGrade = !portalEnabled
-            ? true
-            : (multiStageEnabled
-                ? (stage2Enabled ? hasStage2Image : (stage1Enabled ? hasStage1Image : hasValidImage))
-                : hasValidImage);
+          // قراءة الدرجة المرصودة من جدول التقييمات أو جدول التسليمات وإظهارها للطالب فور رصدها
+          const evHasScore = !!(ev && ev.score !== null && ev.score !== undefined && !isNaN(Number(ev.score)));
+          const subHasScore = !!(sub && sub.score !== null && sub.score !== undefined && !isNaN(Number(sub.score)));
+          const rawNumericScore = evHasScore
+            ? (Number(ev.score) > 0 || !subHasScore ? Number(ev.score) : Number(sub.score))
+            : (subHasScore ? Number(sub.score) : null);
 
-          const hasRecordedGrade = !!(ev && ev.score !== null && ev.score !== undefined && !isNaN(Number(ev.score)) && Number(ev.score) > 0);
-          const isScoreLockedByUpload = hasRecordedGrade && !uploadSatisfiedForGrade;
-          const isGraded = hasRecordedGrade && uploadSatisfiedForGrade;
+          const hasRecordedGrade = rawNumericScore !== null;
+          const isScoreLockedByUpload = false;
+          const isGraded = hasRecordedGrade;
+          const visibleScore = isGraded && showScore ? rawNumericScore : null;
 
-          const isSubmitted = hasValidImage && (sub?.status === 'submitted' || sub?.status === 'pending_evaluation' || sub?.status === 'evaluated' || hasPhotoUrl);
+          const isSubmitted = hasValidImage && (
+            sub?.status === 'submitted' ||
+            sub?.status === 'pending_evaluation' ||
+            sub?.status === 'evaluated' ||
+            sub?.status === 'graded' ||
+            hasSubImages ||
+            hasPhotoUrl
+          );
           const isFullySubmitted = !portalEnabled
             ? (isSubmitted || isGraded)
             : (multiStageEnabled
                 ? ((stage1Enabled ? hasStage1Image : true) && (stage2Enabled ? hasStage2Image : true) && ((stage1Enabled || stage2Enabled) ? true : hasValidImage))
                 : isSubmitted);
 
-          const safeEval = isGraded && ev ? {
-            ...ev,
-            score: Number(ev.score)
+          const safeEval = isGraded ? {
+            ...(ev || { id: sub?.id || pTitle, course_id: course.id, project_name: pTitle }),
+            score: visibleScore
           } : null;
 
           // تجهيز صور التسليم الموحدة
           let submissionObj = null;
           if (hasValidImage) {
-            submissionObj = sub || (ev?.photo_url ? { id: ev.id, images: [{ url: ev.photo_url }], project_name: pTitle, status: isGraded ? 'evaluated' : 'submitted' } : null);
+            submissionObj = sub
+              ? { ...sub, score: visibleScore }
+              : (ev?.photo_url ? { id: ev.id, images: [{ url: ev.photo_url }], project_name: pTitle, status: isGraded ? 'evaluated' : 'submitted', score: visibleScore } : null);
           }
 
           return {
@@ -497,7 +512,7 @@ export async function GET(request: Request) {
             isScoreLockedByUpload,
             submission: submissionObj,
             evaluation: safeEval,
-            score: isGraded ? Number(ev.score) : null,
+            score: visibleScore,
             isGraded,
             status: isGraded ? 'evaluated' : (isSubmitted ? 'submitted' : 'pending'),
           };

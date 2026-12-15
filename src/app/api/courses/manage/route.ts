@@ -10,7 +10,7 @@ export async function POST(request: Request) {
 
   try {
     const body = await request.json();
-    const { action, course_id, name, custom_week_names, shared_with } = body;
+    const { action, course_id, name, custom_week_names, shared_with, course_type, sections } = body;
 
     if (typeof course_id !== 'string' || !course_id || course_id.length > 64) {
       return NextResponse.json({ success: false, message: 'معرف المقرر مطلوب' }, { status: 400 });
@@ -77,6 +77,51 @@ export async function POST(request: Request) {
 
       if (error) throw error;
       return NextResponse.json({ success: true, message: 'تم تحديث المشاركة بنجاح' });
+    }
+
+    if (action === 'update_sections') {
+      const normalizedType = course_type === 'lectures' ? 'lectures' : 'sections';
+      const cleanedSections =
+        normalizedType === 'sections' && Array.isArray(sections)
+          ? Array.from(
+              new Set(
+                sections
+                  .map((s: unknown) => String(s ?? '').trim().slice(0, 30))
+                  .filter(Boolean)
+              )
+            )
+              .slice(0, 60)
+              .sort((a, b) => {
+                const nA = parseInt(a, 10);
+                const nB = parseInt(b, 10);
+                if (!isNaN(nA) && !isNaN(nB)) return nA - nB;
+                return a.localeCompare(b, 'ar');
+              })
+          : [];
+
+      if (normalizedType === 'sections' && cleanedSections.length === 0) {
+        return NextResponse.json(
+          { success: false, message: 'يرجى تحديد سكشن واحد على الأقل أو تحويل المقرر إلى محاضرات عامة' },
+          { status: 400 }
+        );
+      }
+
+      const { data: updatedCourse, error } = await supabaseAdmin
+        .from('courses')
+        .update({
+          course_type: normalizedType,
+          sections: cleanedSections,
+        })
+        .eq('id', course_id)
+        .select('*')
+        .single();
+
+      if (error) throw error;
+      return NextResponse.json({
+        success: true,
+        message: 'تم تحديث السكاشن بنجاح',
+        course: updatedCourse,
+      });
     }
 
     if (action === 'delete') {

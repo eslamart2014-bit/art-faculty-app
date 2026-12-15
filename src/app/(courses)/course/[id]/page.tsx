@@ -3,8 +3,9 @@
 import { useEffect, useState, use } from "react";
 import useSWR from "swr";
 import { useRouter } from "next/navigation";
-import { ArrowRight, BarChart3, BookOpen, ClipboardCheck, GraduationCap, Shield, Star, Users } from "lucide-react";
+import { ArrowRight, BarChart3, BookOpen, ClipboardCheck, GraduationCap, Layers, Shield, Star, Users } from "lucide-react";
 import { supabase } from "@/lib/core/supabase";
+import ManageCourseSectionsModal from "@/components/courses/ManageCourseSectionsModal";
 
 export default function CourseDashboard({ params }: { params: Promise<{ id: string }> }) {
   const router = useRouter();
@@ -43,7 +44,8 @@ export default function CourseDashboard({ params }: { params: Promise<{ id: stri
     return data;
   };
   const [initialCourse] = useState(getCachedCourse);
-  const { data: course, error } = useSWR(`course_${resolvedParams.id}`, fetcher, {
+  const [showManageSections, setShowManageSections] = useState(false);
+  const { data: course, error, mutate } = useSWR(`course_${resolvedParams.id}`, fetcher, {
     fallbackData: initialCourse,
     revalidateOnFocus: false
   });
@@ -139,10 +141,34 @@ export default function CourseDashboard({ params }: { params: Promise<{ id: stri
               ) : (
                 <>
                   <Users size={15} strokeWidth={1.5} color="var(--accent-ink)" />
-                  <span>سكاشن: {course.sections.length}</span>
+                  <span>سكاشن: {Array.isArray(course.sections) && course.sections.length > 0 ? course.sections.join("، ") : "0"}</span>
                 </>
               )}
             </span>
+          </div>
+
+          <div style={{ marginTop: "14px", display: "flex", justifyContent: "center" }}>
+            <button
+              type="button"
+              onClick={() => setShowManageSections(true)}
+              style={{
+                background: "var(--bg-deep)",
+                border: "1px solid var(--border-light)",
+                color: "var(--accent-ink)",
+                padding: "7px 14px",
+                borderRadius: "8px",
+                fontSize: "12.5px",
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                margin: 0,
+              }}
+            >
+              <Layers size={14} strokeWidth={1.5} />
+              <span>إدارة السكاشن</span>
+            </button>
           </div>
         </div>
 
@@ -259,6 +285,15 @@ export default function CourseDashboard({ params }: { params: Promise<{ id: stri
 
         </div>
       </div>
+
+      <ManageCourseSectionsModal
+        isOpen={showManageSections}
+        course={course}
+        onClose={() => setShowManageSections(false)}
+        onUpdated={(updated) => {
+          mutate({ ...course, ...updated }, false);
+        }}
+      />
     </div>
   );
 }

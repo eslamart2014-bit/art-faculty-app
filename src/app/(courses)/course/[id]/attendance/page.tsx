@@ -12,6 +12,7 @@ import {
   Check,
   FileText,
   FolderOpen,
+  Layers,
   Megaphone,
   Menu,
   Plus,
@@ -32,6 +33,9 @@ import { extractStudentCode, getStudentCodeVariants, buildStudentCodeFilter, nor
 import { playScanClickSound, playScanErrorSound, playScanAlreadyAttendedSound, initScannerAudio } from "@/lib/courses/audioHelper";
 import { getStudentTag, setStudentTag } from "@/lib/students/studentTagsHelper";
 import { formatInstructorTitle } from "@/lib/courses/academicHelper";
+import { ARABIC_WEEK_ORDINALS, formatLocalDateKey, resolveOfficialTermBounds } from "@/lib/core/termHelper";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
+import ManageCourseSectionsModal from "@/components/courses/ManageCourseSectionsModal";
 
 const getWeekRangeFromKey = (key: string) => {
   const parts = String(key || '').split('-').map(Number);
@@ -137,15 +141,16 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
     ? initialAttCache.students
     : fallbackStudents;
 
-  const { startOfWeek: initStartOfWeek } = getCurrentWeekRange();
-  const initialWeekKey = getTodayLocalDateStr(initStartOfWeek);
+  const initCachedTerms = initialAttCache?.systemTerms || (typeof window !== 'undefined' ? getLocalCache("cached_system_settings") : null) || null;
+  const initTermBounds = resolveOfficialTermBounds(initCachedTerms, currentCourse?.created_at);
+  const initialWeekKey = getTodayLocalDateStr(initTermBounds.effectiveLastWeekSaturday);
   const initialWeekAttendance =
     initialAttCache?.weekKey === initialWeekKey
       ? filterAttendanceForWeek(initialAttCache?.attendance || [], initialWeekKey)
       : [];
 
   const [course, setCourse] = useState<any>(() => currentCourse);
-  const [systemTerms, setSystemTerms] = useState<any>(() => initialAttCache?.systemTerms || getLocalCache("cached_system_settings") || null);
+  const [systemTerms, setSystemTerms] = useState<any>(() => initCachedTerms);
   const [students, setStudents] = useState<any[]>(() => initialStudents);
   const [makeupStudents, setMakeupStudents] = useState<any[]>(() => initialAttCache?.makeupStudents || []);
   const [attendance, setAttendance] = useState<any[]>(() => initialWeekAttendance);
@@ -224,6 +229,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
   
   // Settings Modal state
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showManageSectionsModal, setShowManageSectionsModal] = useState(false);
   const [absenceLimit, setAbsenceLimit] = useState("3");
 
   // Week Picker state
@@ -261,51 +267,23 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
     };
   }, []);
 
-  const { startOfWeek, endOfWeek } = getCurrentWeekRange();
-  const currentWeekKey = getTodayLocalDateStr(startOfWeek);
-  const [selectedWeekKey, setSelectedWeekKey] = useState<string>(currentWeekKey);
+  const activeTermBounds = resolveOfficialTermBounds(systemTerms, course?.created_at);
+  const currentWeekKey = getTodayLocalDateStr(activeTermBounds.effectiveLastWeekSaturday);
+  const [selectedWeekKey, setSelectedWeekKey] = useState<string>(initialWeekKey);
 
   const [allAttendances, setAllAttendances] = useState<any[]>([]);
   const [totalWeeksCount, setTotalWeeksCount] = useState(0);
 
   const generateWeeks = () => {
-    const arabicNumbers = ["الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع", "العاشر", "الحادي عشر", "الثاني عشر", "الثالث عشر", "الرابع عشر", "الخامس عشر", "السادس عشر", "السابع عشر", "الثامن عشر", "التاسع عشر", "العشرون"];
-    
-    let termStartDateStr: string | null = null;
-    const courseCreatedAt = course?.created_at ? new Date(course.created_at) : new Date();
+    const bounds = resolveOfficialTermBounds(systemTerms, course?.created_at);
+    const termStart = new Date(bounds.termStartWeekSaturday);
+    const effectiveEndWeekStart = new Date(bounds.effectiveLastWeekSaturday);
 
-    if (systemTerms) {
-      const t2s = systemTerms.term2_start;
-      const t1s = systemTerms.term1_start;
-      
-      if (t2s && (courseCreatedAt >= new Date(t2s + "T00:00:00") || new Date() >= new Date(t2s + "T00:00:00"))) {
-        termStartDateStr = t2s;
-      } else if (t1s) {
-        termStartDateStr = t1s;
-      }
-    }
-
-    let startRefDate: Date;
-    if (termStartDateStr) {
-      const [y, m, d] = termStartDateStr.split('-').map(Number);
-      startRefDate = new Date(y, m - 1, d, 0, 0, 0);
-    } else {
-      startRefDate = course?.created_at ? new Date(course.created_at) : new Date();
-    }
-
-    const dayOfWeek = startRefDate.getDay();
-    const daysToSubtract = (dayOfWeek + 1) % 7; 
-    const termStart = new Date(startRefDate);
-    termStart.setDate(startRefDate.getDate() - daysToSubtract);
-    termStart.setHours(0, 0, 0, 0);
-
-    const { startOfWeek: currentWeekStart } = getCurrentWeekRange();
-    
     const weeksList: any[] = [];
     let current = new Date(termStart);
     let index = 0;
-    
-    if (current > currentWeekStart) {
+
+    if (current > effectiveEndWeekStart) {
       const key = getTodayLocalDateStr(current);
       const end = new Date(current);
       end.setDate(current.getDate() + 6);
@@ -318,28 +296,28 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
       });
       return weeksList;
     }
-    
-    while (current <= currentWeekStart) {
+
+    while (current <= effectiveEndWeekStart) {
       const key = getTodayLocalDateStr(current);
-      
+
       const end = new Date(current);
       end.setDate(current.getDate() + 6);
-      
+
       const startStr = current.toLocaleDateString('ar-EG', { day: 'numeric', month: 'long' });
       const endStr = end.toLocaleDateString('ar-EG', { day: 'numeric', month: 'long' });
-      
-      const defaultName = `الأسبوع ${arabicNumbers[index] || (index + 1)}`;
-      
+
+      const defaultName = `الأسبوع ${ARABIC_WEEK_ORDINALS[index] || (index + 1)}`;
+
       weeksList.push({
         key,
         defaultName,
         subtitle: `من ${startStr} إلى ${endStr}`,
       });
-      
+
       current.setDate(current.getDate() + 7);
       index++;
     }
-    
+
     return weeksList.reverse();
   };
 
@@ -400,6 +378,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
       const courseData = courseRes.data;
       if (termsData) {
         setSystemTerms(termsData);
+        setLocalCache("cached_system_settings", termsData);
       }
 
       if (courseData) {
@@ -471,10 +450,24 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
           }
         }
 
-        setAllAttendances(loadedAllAtt || []);
+        const fetchedBounds = resolveOfficialTermBounds(termsData || systemTerms, courseData.created_at);
+        const lastWeekFriday = new Date(fetchedBounds.effectiveLastWeekSaturday);
+        lastWeekFriday.setDate(lastWeekFriday.getDate() + 6);
+        const maxOfficialDateStr = fetchedBounds.termEnd ? formatLocalDateKey(lastWeekFriday) : null;
+        const minOfficialDateStr = fetchedBounds.termStartStr;
+
+        const officialLoadedAllAtt = (loadedAllAtt || []).filter((a: any) => {
+          const dStr = String(a?.date || '').slice(0, 10);
+          if (!dStr) return false;
+          if (dStr < minOfficialDateStr) return false;
+          if (maxOfficialDateStr && dStr > maxOfficialDateStr) return false;
+          return true;
+        });
+
+        setAllAttendances(officialLoadedAllAtt);
 
         const distinctWeekStarts = new Set();
-        (loadedAllAtt || []).forEach((a: any) => {
+        officialLoadedAllAtt.forEach((a: any) => {
            const parts = String(a.date || '').split('-').map(Number);
            const d = parts.length === 3 && !parts.some(isNaN)
              ? new Date(parts[0], parts[1] - 1, parts[2], 0, 0, 0)
@@ -507,7 +500,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
           students: loadedStudents,
           makeupStudents: loadedMakeup,
           instructorName: instName,
-          allAttendances: loadedAllAtt || [],
+          allAttendances: officialLoadedAllAtt,
           ...(selectedWeekKey === currentWeekKey
             ? { weekKey: selectedWeekKey, attendance: cleanLoadedAtt }
             : {}),
@@ -1240,12 +1233,10 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
     
     setSaving(true);
     try {
-      const { data: { session } } = await supabase.auth.getSession();
-      const res = await fetch("/api/bot/notify_warning", {
+      const res = await staffFetch("/api/bot/notify_warning", {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          ...(session?.access_token ? { "Authorization": `Bearer ${session.access_token}` } : {})
         },
         body: JSON.stringify({ warnings, courseName: course.name, limit })
       });
@@ -1339,6 +1330,27 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
           <Menu size={18} strokeWidth={1.5} />
         </button>
       </div>
+
+      {activeTermBounds.isAfterTermEnd && (
+        <div
+          className="tabular-nums"
+          style={{
+            margin: "10px 16px 0 16px",
+            padding: "9px 12px",
+            borderRadius: "8px",
+            background: "rgba(245, 158, 11, 0.12)",
+            border: "1px solid rgba(245, 158, 11, 0.35)",
+            color: "var(--warning-ink)",
+            fontSize: "12px",
+            fontWeight: 500,
+            direction: "rtl",
+            textAlign: "right",
+            lineHeight: 1.5,
+          }}
+        >
+          انتهت فترة الترم رسمياً ({activeTermBounds.termEndStr}) — تم إيقاف عد أي سكاشن أو أسابيع جديدة، ويمكنك مراجعة الأسابيع السابقة فقط.
+        </div>
+      )}
 
       {/* Action Buttons */}
       <div style={{ display: "flex", gap: "8px", padding: "12px 16px", direction: "rtl" }}>
@@ -1994,6 +2006,54 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
               </button>
             </div>
 
+            <div style={{ marginBottom: "14px" }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  background: "var(--bg-deep)",
+                  padding: "11px 14px",
+                  borderRadius: "10px",
+                  border: "1px solid var(--border)",
+                  gap: "10px",
+                }}
+              >
+                <div>
+                  <div style={{ color: "var(--text)", fontSize: "13px", fontWeight: 600, display: "flex", alignItems: "center", gap: "6px" }}>
+                    <Layers size={15} strokeWidth={1.5} color="var(--accent-ink)" />
+                    <span>إدارة السكاشن</span>
+                  </div>
+                  <div className="tabular-nums" style={{ color: "var(--text-secondary)", fontSize: "11.5px", marginTop: "3px" }}>
+                    {course.course_type === "lectures"
+                      ? "محاضرات عامة (كامل الفرقة)"
+                      : `السكاشن المضافة: ${Array.isArray(course.sections) && course.sections.length > 0 ? course.sections.join("، ") : "لا يوجد"}`}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSettingsModal(false);
+                    setShowManageSectionsModal(true);
+                  }}
+                  style={{
+                    background: "var(--primary)",
+                    color: "#ffffff",
+                    border: "1px solid var(--primary)",
+                    padding: "7px 12px",
+                    borderRadius: "8px",
+                    fontSize: "12px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    whiteSpace: "nowrap",
+                    margin: 0,
+                  }}
+                >
+                  فتح الإدارة
+                </button>
+              </div>
+            </div>
+
             <div style={{ marginBottom: "16px" }}>
               <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", background: "var(--bg-deep)", padding: "10px 14px", borderRadius: "10px", border: "1px solid var(--border)" }}>
                 <span style={{ color: "var(--text-secondary)", fontSize: "13px" }}>حد الإنذار (أسابيع الغياب):</span>
@@ -2125,6 +2185,24 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
           </div>
         </div>
       )}
+
+      <ManageCourseSectionsModal
+        isOpen={showManageSectionsModal}
+        course={course}
+        onClose={() => setShowManageSectionsModal(false)}
+        onUpdated={(updated) => {
+          const nextCourse = { ...course, ...updated };
+          setCourse(nextCourse);
+          if (nextCourse.course_type === "lectures") {
+            setSelectedSection("محاضرات");
+          } else if (Array.isArray(nextCourse.sections) && nextCourse.sections.length > 0) {
+            if (!nextCourse.sections.includes(selectedSection) && selectedSection !== "تخلفات") {
+              setSelectedSection(nextCourse.sections[0]);
+            }
+          }
+          fetchData();
+        }}
+      />
 
     </div>
   );

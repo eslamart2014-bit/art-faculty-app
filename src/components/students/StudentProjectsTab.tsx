@@ -357,7 +357,7 @@ export default function StudentProjectsTab({
                         zIndex: 4
                       }}>
                         <span style={{ width: "5px", height: "5px", borderRadius: "50%", background: "#ffffff", display: "inline-block" }} />
-                        <span>{hasNewGrade ? `درجة جديدة: ${proj.score}` : proj.isScoreLockedByUpload ? "ارفع المشروع لإظهار درجتك" : "مشروع جديد"}</span>
+                        <span>{hasNewGrade ? (proj.showScore !== false && proj.score !== null ? `درجة جديدة: ${proj.score}` : "تم تقييم المشروع") : proj.isScoreLockedByUpload ? "ارفع المشروع لإظهار درجتك" : "مشروع جديد"}</span>
                       </div>
                     )}
                     {/* رأس الكارت: اسم المشروع وحالة الرفع والمؤقت */}
@@ -376,28 +376,34 @@ export default function StudentProjectsTab({
                           display: "inline-flex",
                           alignItems: "center",
                           gap: "4px",
-                          background: proj.portalEnabled === false
-                            ? (proj.isGraded ? "rgba(16, 185, 129, 0.14)" : "rgba(56, 189, 248, 0.12)")
+                          background: proj.isGraded
+                            ? "rgba(16, 185, 129, 0.14)"
+                            : proj.portalEnabled === false
+                            ? "rgba(56, 189, 248, 0.12)"
                             : proj.multiStageEnabled 
                             ? (proj.isFullySubmitted ? "rgba(16, 185, 129, 0.14)" : (proj.hasStage1Image || proj.hasStage2Image) ? "rgba(56, 189, 248, 0.14)" : "rgba(245, 158, 11, 0.14)")
                             : (proj.isSubmitted ? "rgba(16, 185, 129, 0.14)" : "rgba(245, 158, 11, 0.14)"),
-                          color: proj.portalEnabled === false
-                            ? (proj.isGraded ? "var(--success-ink)" : "var(--accent-ink)")
+                          color: proj.isGraded
+                            ? "var(--success-ink)"
+                            : proj.portalEnabled === false
+                            ? "var(--accent-ink)"
                             : proj.multiStageEnabled
                             ? (proj.isFullySubmitted ? "var(--success-ink)" : (proj.hasStage1Image || proj.hasStage2Image) ? "var(--accent-ink)" : "var(--warning-ink)")
                             : (proj.isSubmitted ? "var(--success-ink)" : "var(--warning-ink)"),
                           border: `1px solid ${
-                            proj.portalEnabled === false
-                              ? (proj.isGraded ? "rgba(16, 185, 129, 0.35)" : "rgba(56, 189, 248, 0.3)")
+                            proj.isGraded
+                              ? "rgba(16, 185, 129, 0.35)"
+                              : proj.portalEnabled === false
+                              ? "rgba(56, 189, 248, 0.3)"
                               : proj.multiStageEnabled
                               ? (proj.isFullySubmitted ? "rgba(16, 185, 129, 0.35)" : (proj.hasStage1Image || proj.hasStage2Image) ? "rgba(56, 189, 248, 0.35)" : "rgba(245, 158, 11, 0.35)")
                               : (proj.isSubmitted ? "rgba(16, 185, 129, 0.35)" : "rgba(245, 158, 11, 0.35)")
                           }`
                         }}>
-                          {proj.portalEnabled === false
-                            ? (proj.isGraded
-                                ? <><Check size={12} strokeWidth={1.5} /><span>تم التقييم</span></>
-                                : <><Award size={12} strokeWidth={1.5} /><span>تقييم حضوري</span></>)
+                          {proj.isGraded
+                            ? <><Check size={12} strokeWidth={1.5} /><span>تم التقييم</span></>
+                            : proj.portalEnabled === false
+                            ? <><Award size={12} strokeWidth={1.5} /><span>تقييم حضوري</span></>
                             : proj.multiStageEnabled
                             ? (proj.isFullySubmitted
                                 ? <><Check size={12} strokeWidth={1.5} /><span>مكتمل التسليم</span></>
@@ -470,7 +476,7 @@ export default function StudentProjectsTab({
                             <span>تم التقييم</span>
                           </span>
                           <span className="tabular-nums" style={{ color: "var(--text)", fontWeight: 600, fontSize: "13px" }}>
-                            {proj.score} / {proj.maxScore}
+                            {proj.showScore !== false && proj.score !== null ? `${proj.score} / ${proj.maxScore}` : "معتمد"}
                           </span>
                         </div>
                       ) : proj.isScoreLockedByUpload ? (
@@ -1001,7 +1007,9 @@ export default function StudentProjectsTab({
                           <Award size={18} strokeWidth={1.5} />
                           <span>الدرجة المرصودة للمشروع:</span>
                           <span className="tabular-nums" style={{ fontSize: "18px", color: "#ffffff", background: "var(--success)", padding: "2px 12px", borderRadius: "6px", fontWeight: 600 }}>
-                            {selectedProjectForView.score} من {selectedProjectForView.maxScore}
+                            {selectedProjectForView.showScore !== false && selectedProjectForView.score !== null
+                              ? `${selectedProjectForView.score} من ${selectedProjectForView.maxScore}`
+                              : "معتمد"}
                           </span>
                         </div>
                         <div style={{ color: "var(--success-ink)", fontSize: "12px", fontWeight: 500, display: "flex", alignItems: "center", justifyContent: "center", gap: "4px" }}>
@@ -1133,7 +1141,9 @@ export default function StudentProjectsTab({
                           <Award size={18} strokeWidth={1.5} />
                           <span>الدرجة المرصودة:</span>
                           <span className="tabular-nums" style={{ fontSize: "18px", color: "#ffffff", background: "var(--success)", padding: "2px 12px", borderRadius: "6px", fontWeight: 600 }}>
-                            {selectedProjectForView.score} من {selectedProjectForView.maxScore}
+                            {selectedProjectForView.showScore !== false && selectedProjectForView.score !== null
+                              ? `${selectedProjectForView.score} من ${selectedProjectForView.maxScore}`
+                              : "معتمد"}
                           </span>
                         </div>
                         <div style={{ color: "var(--success-ink)", fontSize: "12px", fontWeight: 500, display: "flex", alignItems: "center", justifyContent: "center", gap: "4px" }}>
@@ -1188,7 +1198,9 @@ export default function StudentProjectsTab({
                           <Award size={18} strokeWidth={1.5} />
                           <span>الدرجة المرصودة:</span>
                           <span className="tabular-nums" style={{ fontSize: "18px", color: "#ffffff", background: "var(--success)", padding: "2px 12px", borderRadius: "6px", fontWeight: 600 }}>
-                            {selectedProjectForView.score} من {selectedProjectForView.maxScore}
+                            {selectedProjectForView.showScore !== false && selectedProjectForView.score !== null
+                              ? `${selectedProjectForView.score} من ${selectedProjectForView.maxScore}`
+                              : "معتمد"}
                           </span>
                         </div>
                         <div style={{ color: "var(--success-ink)", fontSize: "12px", fontWeight: 500, display: "flex", alignItems: "center", justifyContent: "center", gap: "4px" }}>
@@ -1222,16 +1234,44 @@ export default function StudentProjectsTab({
 
               if (isSingleExpired) {
                 return (
-                  <div style={{ background: "rgba(239, 68, 68, 0.1)", border: "1px solid rgba(239, 68, 68, 0.35)", borderRadius: "12px", padding: "24px 16px", textAlign: "center" }}>
-                    <div style={{ color: "var(--error-ink)", display: "flex", justifyContent: "center", gap: "8px", marginBottom: "10px" }}>
-                      <Ban size={32} strokeWidth={1.5} />
-                      <Lock size={32} strokeWidth={1.5} />
-                    </div>
-                    <div style={{ color: "var(--error-ink)", fontWeight: 600, fontSize: "15px", marginBottom: "6px" }}>
-                      انتهت المهلة المحددة لرفع صور هذا المشروع
-                    </div>
-                    <div style={{ color: "var(--text-secondary)", fontSize: "12px", maxWidth: "340px", margin: "0 auto", lineHeight: 1.6 }}>
-                      تم إغلاق إمكانية رفع الصور لهذا المشروع لانتهاء المهلة الزمنية المحددة من قِبل أستاذ المقرر. في حال الحاجة لرفع العمل، يرجى مراجعة أستاذ المقرر لتمديد الموعد.
+                  <div style={{ display: "flex", flexDirection: "column", gap: "14px" }}>
+                    {selectedProjectForView.isGraded && (
+                      <div style={{
+                        background: "rgba(16, 185, 129, 0.1)",
+                        border: "1.5px solid var(--success)",
+                        borderRadius: "12px",
+                        padding: "18px 16px",
+                        textAlign: "center",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: "8px"
+                      }}>
+                        <div style={{ color: "var(--success-ink)", fontWeight: 600, fontSize: "15px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px", flexWrap: "wrap" }}>
+                          <Award size={18} strokeWidth={1.5} />
+                          <span>الدرجة المرصودة:</span>
+                          <span className="tabular-nums" style={{ fontSize: "18px", color: "#ffffff", background: "var(--success)", padding: "2px 12px", borderRadius: "6px", fontWeight: 600 }}>
+                            {selectedProjectForView.showScore !== false && selectedProjectForView.score !== null
+                              ? `${selectedProjectForView.score} من ${selectedProjectForView.maxScore}`
+                              : "معتمد"}
+                          </span>
+                        </div>
+                        <div style={{ color: "var(--success-ink)", fontSize: "12px", fontWeight: 500, display: "flex", alignItems: "center", justifyContent: "center", gap: "4px" }}>
+                          <Check size={14} strokeWidth={1.5} />
+                          <span>تم تقييم المشروع حضورياً واعتماده رسمياً</span>
+                        </div>
+                      </div>
+                    )}
+                    <div style={{ background: "rgba(239, 68, 68, 0.1)", border: "1px solid rgba(239, 68, 68, 0.35)", borderRadius: "12px", padding: "24px 16px", textAlign: "center" }}>
+                      <div style={{ color: "var(--error-ink)", display: "flex", justifyContent: "center", gap: "8px", marginBottom: "10px" }}>
+                        <Ban size={32} strokeWidth={1.5} />
+                        <Lock size={32} strokeWidth={1.5} />
+                      </div>
+                      <div style={{ color: "var(--error-ink)", fontWeight: 600, fontSize: "15px", marginBottom: "6px" }}>
+                        انتهت المهلة المحددة لرفع صور هذا المشروع
+                      </div>
+                      <div style={{ color: "var(--text-secondary)", fontSize: "12px", maxWidth: "340px", margin: "0 auto", lineHeight: 1.6 }}>
+                        تم إغلاق إمكانية رفع الصور لهذا المشروع لانتهاء المهلة الزمنية المحددة من قِبل أستاذ المقرر.
+                      </div>
                     </div>
                   </div>
                 );
@@ -1239,7 +1279,33 @@ export default function StudentProjectsTab({
 
               return (
                 <div style={{ display: "flex", flexDirection: "column", gap: "14px", textAlign: "center", padding: "8px 0" }}>
-                  {gradeRequirementBanner}
+                  {selectedProjectForView.isGraded && (
+                    <div style={{
+                      background: "rgba(16, 185, 129, 0.1)",
+                      border: "1.5px solid var(--success)",
+                      borderRadius: "12px",
+                      padding: "16px",
+                      textAlign: "center",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: "6px"
+                    }}>
+                      <div style={{ color: "var(--success-ink)", fontWeight: 600, fontSize: "15px", display: "flex", alignItems: "center", justifyContent: "center", gap: "8px", flexWrap: "wrap" }}>
+                        <Award size={18} strokeWidth={1.5} />
+                        <span>الدرجة المرصودة:</span>
+                        <span className="tabular-nums" style={{ fontSize: "18px", color: "#ffffff", background: "var(--success)", padding: "2px 12px", borderRadius: "6px", fontWeight: 600 }}>
+                          {selectedProjectForView.showScore !== false && selectedProjectForView.score !== null
+                            ? `${selectedProjectForView.score} من ${selectedProjectForView.maxScore}`
+                            : "معتمد"}
+                        </span>
+                      </div>
+                      <div style={{ color: "var(--success-ink)", fontSize: "12px", fontWeight: 500, display: "flex", alignItems: "center", justifyContent: "center", gap: "4px" }}>
+                        <Check size={14} strokeWidth={1.5} />
+                        <span>تم تقييم المشروع حضورياً واعتماده رسمياً (ويمكنك إرفاق صورة العمل بالأسفل)</span>
+                      </div>
+                    </div>
+                  )}
+                  {!selectedProjectForView.isGraded && gradeRequirementBanner}
                   {nonDeletableWarningBanner}
 
                   <div style={{ display: "flex", justifyContent: "center", color: "var(--accent-ink)" }}>

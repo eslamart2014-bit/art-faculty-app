@@ -1,4 +1,5 @@
 import { supabase } from "@/lib/core/supabase";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
 
 // Local Storage Cache Helpers
 export const getLocalCache = (key: string) => {
@@ -141,17 +142,24 @@ export const processQueue = async () => {
         success = true;
       }
       else if (action.type === 'MANUAL_EVALUATION') {
-        const { course_id, student_id, project_name, score, max_score, teacher_id } = action.payload;
-        const { data: ex } = await supabase.from("evaluations").select("id, score").eq("course_id", course_id).eq("student_id", student_id).eq("project_name", project_name).maybeSingle();
-        if (ex) {
-          if (ex.score !== score) {
-            await supabase.from("evaluations").update({ score, created_at: action.timestamp }).eq("id", ex.id);
-          }
-        } else {
-          await supabase.from("evaluations").insert({ course_id, student_id, project_name, score, max_score, teacher_id, created_at: action.timestamp });
+        const { course_id, student_id, project_name, score, markAttendance, date } = action.payload;
+        const res = await staffFetch('/api/courses/evaluate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            course_id,
+            project_name,
+            items: [{ student_id, score }],
+            mark_attendance: Boolean(markAttendance),
+            attendance_date: date || null,
+          }),
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || `Evaluation sync failed (${res.status})`);
         }
         try {
-          fetch('/api/push/notify-evaluation', {
+          staffFetch('/api/push/notify-evaluation', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ student_id, course_id, project_name, score })
@@ -160,28 +168,35 @@ export const processQueue = async () => {
         success = true;
       }
       else if (action.type === 'CAMERA_EVALUATION') {
-        const { course_id, project_name, max_score, teacher_id, students, markAttendance, date } = action.payload;
-        for (const s of students) {
-          const { data: ex } = await supabase.from("evaluations").select("id, score").eq("course_id", course_id).eq("student_id", s.id).eq("project_name", project_name).maybeSingle();
-          if (ex) {
-            if (ex.score !== s.score) await supabase.from("evaluations").update({ score: s.score, created_at: action.timestamp }).eq("id", ex.id);
-          } else {
-            await supabase.from("evaluations").insert({ course_id, student_id: s.id, project_name, score: s.score, max_score, teacher_id, created_at: action.timestamp });
+        const { course_id, project_name, students, markAttendance, date } = action.payload;
+        const validItems = (students || [])
+          .filter((s: any) => s && s.id && s.score !== null && s.score !== undefined && !isNaN(Number(s.score)))
+          .map((s: any) => ({ student_id: s.id, score: Number(s.score) }));
+
+        if (validItems.length > 0) {
+          const res = await staffFetch('/api/courses/evaluate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              course_id,
+              project_name,
+              items: validItems,
+              mark_attendance: Boolean(markAttendance),
+              attendance_date: date || null,
+            }),
+          });
+          if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || `Batch evaluation sync failed (${res.status})`);
           }
-          try {
-            fetch('/api/push/notify-evaluation', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ student_id: s.id, course_id, project_name, score: s.score })
-            }).catch(() => {});
-          } catch (_) {}
-          if (markAttendance) {
-            const { data: attEx } = await supabase.from("attendance").select("id, status").eq("course_id", course_id).eq("student_id", s.id).eq("date", date).maybeSingle();
-            if (attEx) {
-              if (attEx.status !== 'حاضر') await supabase.from("attendance").update({ status: 'حاضر', created_at: action.timestamp }).eq("id", attEx.id);
-            } else {
-              await supabase.from("attendance").insert({ course_id, student_id: s.id, date, status: 'حاضر', teacher_id, created_at: action.timestamp });
-            }
+          for (const item of validItems) {
+            try {
+              staffFetch('/api/push/notify-evaluation', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ student_id: item.student_id, course_id, project_name, score: item.score })
+              }).catch(() => {});
+            } catch (_) {}
           }
         }
         success = true;

@@ -33,6 +33,7 @@ import {
 import { formatStudentCode } from "@/lib/students/codeHelper";
 import QRScanner from "@/components/scanner/QRScanner";
 import { extractStudentCode } from "@/lib/students/codeHelper";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
 
 export default function InstructorPage() {
   // 1. Instructor Identity & Selection
@@ -106,48 +107,32 @@ export default function InstructorPage() {
   const isPrimaryAdmin = currentUser?.role === "مدير";
 
   const handleSaveScore = async (studentCode: string) => {
-    if (scoreInput === "" || isNaN(Number(scoreInput))) {
+    if (scoreInput.trim() === "" || isNaN(Number(scoreInput))) {
       alert("يرجى إدخال درجة صحيحة");
       return;
     }
     const numScore = Number(scoreInput);
+    if (numScore < 0) {
+      alert("لا يمكن أن تكون الدرجة أقل من صفر");
+      return;
+    }
     setSavingScore(true);
 
     try {
-      const { supabase } = await import("@/lib/core/supabase");
-      const { data: st } = await supabase.from("students").select("id").eq("student_code", studentCode).maybeSingle();
-      if (!st) {
-        alert("لم يتم العثور على الطالب في قاعدة البيانات");
-        setSavingScore(false);
-        return;
-      }
+      const res = await staffFetch("/api/courses/evaluate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          course_id: selectedCourseId,
+          project_name: selectedProjectName,
+          items: [{ student_code: studentCode, score: numScore }],
+        }),
+      });
+      const data = await res.json();
 
-      const { error } = await supabase.from("evaluations").upsert({
-        course_id: selectedCourseId,
-        student_id: st.id,
-        project_name: selectedProjectName,
-        score: numScore,
-        teacher_id: currentUser?.id || null,
-        updated_at: new Date().toISOString()
-      }, { onConflict: "course_id,student_id,project_name" });
-
-      if (error) {
-        console.error("Evaluation save error:", error);
-        alert("تعذر حفظ الدرجة: " + error.message);
+      if (!res.ok || !data.success) {
+        alert("تعذر حفظ الدرجة: " + (data.error || data.message || "خطأ في السيرفر"));
       } else {
-        // Also sync status and score to student_submissions
-        try {
-          await supabase.from("student_submissions").update({
-            score: numScore,
-            status: "graded",
-            updated_at: new Date().toISOString()
-          }).eq("course_id", selectedCourseId)
-            .eq("student_code", studentCode)
-            .eq("project_name", selectedProjectName);
-        } catch (subErr) {
-          console.warn("Submissions sync warning:", subErr);
-        }
-
         setSubmissions(prev => prev.map(s => {
           if (s.student_code === studentCode) {
             return { ...s, score: numScore, status: "graded" };
@@ -158,7 +143,7 @@ export default function InstructorPage() {
         setFeedbackMsg(`تم رصد وتحديث الدرجة (${numScore}) بنجاح.`);
       }
     } catch (e: any) {
-      alert("خطأ: " + e.message);
+      alert("خطأ في الاتصال بالسيرفر: " + (e?.message || e));
     } finally {
       setSavingScore(false);
     }
@@ -172,7 +157,7 @@ export default function InstructorPage() {
   const fetchInstructors = async () => {
     setLoadingInitial(true);
     try {
-      const res = await fetch("/api/instructor/submissions");
+      const res = await staffFetch("/api/instructor/submissions");
       const data = await res.json();
       if (data.instructors) {
         setInstructors(data.instructors);
@@ -200,7 +185,7 @@ export default function InstructorPage() {
     setGalleryViewMode("grid");
 
     try {
-      const res = await fetch(`/api/instructor/submissions?instructor_id=${inst.id}`);
+      const res = await staffFetch(`/api/instructor/submissions?instructor_id=${inst.id}`);
       const data = await res.json();
       if (data.courses) {
         const cleanCourses = (data.courses || [])
@@ -224,7 +209,7 @@ export default function InstructorPage() {
     if (!instId || !cId || !pName) return;
     setLoadingSubmissions(true);
     try {
-      const res = await fetch(
+      const res = await staffFetch(
         `/api/instructor/submissions?instructor_id=${instId}&course_id=${cId}&project_name=${encodeURIComponent(pName)}`
       );
       const data = await res.json();
@@ -263,7 +248,7 @@ export default function InstructorPage() {
     const timer = setTimeout(async () => {
       setIsSearching(true);
       try {
-        const res = await fetch(
+        const res = await staffFetch(
           `/api/instructor/submissions?instructor_id=${selectedInstructor.id}&q=${encodeURIComponent(trimmed)}`
         );
         const data = await res.json();
@@ -286,7 +271,7 @@ export default function InstructorPage() {
     setIsSearching(true);
     setExpandedStudentId(null);
     try {
-      const res = await fetch(
+      const res = await staffFetch(
         `/api/instructor/submissions?instructor_id=${selectedInstructor.id}&q=${encodeURIComponent(q)}`
       );
       const data = await res.json();
@@ -400,7 +385,7 @@ export default function InstructorPage() {
     setFeedbackMsg(null);
 
     try {
-      const res = await fetch("/api/instructor/allow-retake", {
+      const res = await staffFetch("/api/instructor/allow-retake", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

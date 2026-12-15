@@ -2,6 +2,7 @@ import { useState, useEffect } from "react";
 import { supabase } from "@/lib/core/supabase";
 import PasswordConfirmModal from "@/components/auth/PasswordConfirmModal";
 import { Archive, Download, GraduationCap, Inbox, RotateCcw, Search, Trash2, X } from "lucide-react";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
 
 interface ArchiveModalProps {
   isOpen: boolean;
@@ -117,7 +118,7 @@ export default function ArchiveModal({ isOpen, onClose, user, onItemRestored }: 
       const courseId = archive.original_data.course_id;
       // مسح كافة وسائط وصور المقرر من سحابة التخزين
       try {
-        await fetch('/api/courses/delete-media', {
+        await staffFetch('/api/courses/delete-media', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ course_id: courseId })

@@ -56,6 +56,7 @@ const QRScanner = dynamic(() => import("@/components/scanner/QRScanner"), { ssr:
 import { extractStudentCode, getStudentCodeVariants, buildStudentCodeFilter, normalizeAcademicYear } from "@/lib/students/codeHelper";
 import { playScanClickSound, playScanErrorSound, playScanAlreadyEvaluatedSound } from "@/lib/courses/audioHelper";
 import { getStudentTag, setStudentTag } from "@/lib/students/studentTagsHelper";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
 
 
 
@@ -968,17 +969,25 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
 
         const subImages = Array.isArray(sub?.images) ? sub.images : [];
         const primaryUrl = ex?.photo_url || subImages[0]?.url || (typeof subImages[0] === 'string' ? subImages[0] : null);
+        const subNumericScore = (sub && sub.score !== null && sub.score !== undefined && !isNaN(Number(sub.score))) ? Number(sub.score) : null;
+        const evNumericScore = (ex && ex.score !== null && ex.score !== undefined && !isNaN(Number(ex.score))) ? Number(ex.score) : null;
+        const mergedNumericScore = evNumericScore !== null
+          ? (evNumericScore > 0 || subNumericScore === null ? evNumericScore : subNumericScore)
+          : subNumericScore;
 
         if (primaryUrl) {
           if (!ex) {
-            ex = { id: null, score: sub?.score, photo_url: primaryUrl, created_at: sub?.created_at, images: subImages };
+            ex = { id: null, score: mergedNumericScore, photo_url: primaryUrl, created_at: sub?.created_at, images: subImages };
           } else {
+            ex.score = mergedNumericScore;
             ex.photo_url = primaryUrl;
             ex.images = subImages.length > 0 ? subImages : (ex.photo_url ? [{ url: ex.photo_url }] : []);
           }
+        } else if (ex) {
+          ex.score = mergedNumericScore;
         }
 
-        const existingScore = (ex && ex.score !== null && !isNaN(Number(ex.score)) && Number(ex.score) > 0) ? Number(ex.score) : null;
+        const existingScore = mergedNumericScore;
         const isAlreadyEvaluated = existingScore !== null;
 
         const studentWithData = {
@@ -1070,40 +1079,86 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
     setSavingActiveStudent(true);
     try {
       const student = activeScannedStudent.student;
-      
-      // 1. Save evaluation to DB
-      await supabase.from("evaluations").upsert({
-        course_id: course.id,
-        student_id: student.id,
-        project_name: selectedProject.name,
-        score: scoreNum,
-        teacher_id: course.teacher_id,
-        created_at: new Date().toISOString()
-      }, { onConflict: 'course_id,student_id,project_name' });
-      try {
-        fetch('/api/push/notify-evaluation', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            student_id: student.id,
-            course_id: course.id,
-            project_name: selectedProject.name,
-            score: scoreNum
-          })
-        }).catch(() => {});
-      } catch (_) {}
+      const today = getTodayLocalDateStr();
 
-      // 2. Mark attendance if checked
-      if (markAttendanceWithEval) {
-        const today = getTodayLocalDateStr();
-        await supabase.from("attendance").upsert({
+      let savedOffline = false;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        addToQueue('MANUAL_EVALUATION', {
           course_id: course.id,
           student_id: student.id,
-          date: today,
-          status: "حاضر",
-          teacher_id: course.teacher_id
-        }, { onConflict: 'course_id,student_id,date' });
+          project_name: selectedProject.name,
+          score: scoreNum,
+          teacher_id: course.teacher_id,
+          markAttendance: markAttendanceWithEval,
+          date: today
+        });
+        savedOffline = true;
+      } else {
+        try {
+          const res = await staffFetch('/api/courses/evaluate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              course_id: course.id,
+              project_name: selectedProject.name,
+              items: [{ student_id: student.id, student_code: student.student_code, score: scoreNum }],
+              mark_attendance: markAttendanceWithEval,
+              attendance_date: today,
+            })
+          });
+          const resData = await res.json().catch(() => ({}));
+          if (!res.ok || !resData.success) {
+            throw new Error(resData.error || resData.message || `تعذر حفظ التقييم على السيرفر (${res.status})`);
+          }
+        } catch (netErr: any) {
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            addToQueue('MANUAL_EVALUATION', {
+              course_id: course.id,
+              student_id: student.id,
+              project_name: selectedProject.name,
+              score: scoreNum,
+              teacher_id: course.teacher_id,
+              markAttendance: markAttendanceWithEval,
+              date: today
+            });
+            savedOffline = true;
+          } else {
+            throw netErr;
+          }
+        }
+      }
 
+      if (!savedOffline) {
+        try {
+          staffFetch('/api/push/notify-evaluation', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              student_id: student.id,
+              course_id: course.id,
+              project_name: selectedProject.name,
+              score: scoreNum
+            })
+          }).catch(() => {});
+        } catch (_) {}
+
+        try {
+          staffFetch('/api/bot/notify_eval', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              studentId: student.id,
+              courseId: course.id,
+              projectName: selectedProject.name,
+              score: scoreNum,
+              projectShowScore: selectedProject.show_score
+            })
+          }).catch(() => {});
+        } catch (_) {}
+      }
+
+      // Update local attendance cache if checked
+      if (markAttendanceWithEval) {
         const cachedAtt = getLocalCache(`cache_attendance_${course.id}`);
         if (cachedAtt) {
           const nowD = new Date();
@@ -1119,24 +1174,6 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
           setLocalCache(`cache_attendance_${course.id}`, cachedAtt);
         }
       }
-
-      // 3. Send Telegram Notification
-      supabase.auth.getSession().then(({ data: { session } }) => {
-        fetch('/api/bot/notify_eval', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(session?.access_token ? { 'Authorization': `Bearer ${session.access_token}` } : {})
-          },
-          body: JSON.stringify({
-            studentId: student.id,
-            courseId: course.id,
-            projectName: selectedProject.name,
-            score: scoreNum,
-            projectShowScore: selectedProject.show_score
-          })
-        }).catch(() => {});
-      });
 
       vibrateSuccess();
       
@@ -1170,66 +1207,83 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
 
   const handleBatchSaveEvaluations = async () => {
     if (!selectedProject || scannedStudents.length === 0) return;
+
+    // منع تحويل الطلاب غير المقيّمين إلى صفر بالخطأ
+    const missingScoreStudent = scannedStudents.find(
+      (s) => s.score === null || s.score === undefined || String(s.score).trim() === "" || isNaN(Number(s.score))
+    );
+    if (missingScoreStudent) {
+      vibrateError();
+      alert(`الطالب (${missingScoreStudent.student?.full_name || "في القائمة"}) لم يتم إدخال درجة له بعد!\nيرجى تحديد الدرجة لجميع الطلاب في القائمة أو حذف من لم يُقيَّم قبل الحفظ.`);
+      return;
+    }
+
     setSavingBatch(true);
-
-    const evalInserts = scannedStudents.map(s => ({
-      course_id: course.id,
-      student_id: s.student.id,
-      project_name: selectedProject.name,
-      score: s.score !== null ? s.score : 0,
-      teacher_id: course.teacher_id
-    }));
-
-    for (const s of scannedStudents) {
-      // LOW-7 FIX: Clamp score between 0 and max_score
-      const rawScore = s.score !== null ? Number(s.score) : 0;
-      const validScore = Math.min(Math.max(isNaN(rawScore) ? 0 : rawScore, 0), selectedProject.max_score);
-
-      const { data: existing } = await supabase.from("evaluations").select("id, score").eq("course_id", course.id).eq("student_id", s.student.id).eq("project_name", selectedProject.name).maybeSingle();
-      if (existing) {
-        if (existing.score !== validScore) { await supabase.from("evaluations").update({ score: validScore, created_at: new Date().toISOString() }).eq("id", existing.id); }
-      } else {
-        await supabase.from("evaluations").insert({
-          course_id: course.id,
+    try {
+      const today = getTodayLocalDateStr();
+      const batchItems = scannedStudents.map((s) => {
+        const rawScore = Number(s.score);
+        const validScore = Math.min(Math.max(rawScore, 0), selectedProject.max_score);
+        return {
           student_id: s.student.id,
-          project_name: selectedProject.name,
+          student_code: s.student.student_code,
           score: validScore,
-          max_score: selectedProject.max_score,
-          teacher_id: course.teacher_id
+        };
+      });
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        addToQueue('CAMERA_EVALUATION', {
+          course_id: course.id,
+          project_name: selectedProject.name,
+          teacher_id: course.teacher_id,
+          students: batchItems.map((b) => ({ id: b.student_id, score: b.score })),
+          markAttendance: markAttendanceWithEval,
+          date: today,
         });
-      }
-      try {
-        fetch('/api/push/notify-evaluation', {
+      } else {
+        const res = await staffFetch('/api/courses/evaluate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            student_id: s.student.id,
             course_id: course.id,
             project_name: selectedProject.name,
-            score: validScore
-          })
-        }).catch(() => {});
-      } catch (_) {}
-    }
+            items: batchItems,
+            mark_attendance: markAttendanceWithEval,
+            attendance_date: today,
+          }),
+        });
+        const resData = await res.json().catch(() => ({}));
+        if (!res.ok || !resData.success) {
+          throw new Error(resData.error || resData.message || `تعذر حفظ التقييمات على السيرفر (${res.status})`);
+        }
 
-    if (markAttendanceWithEval) {
-      const now = new Date();
-      const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-      const attInserts = scannedStudents.map(s => ({
-        course_id: course.id,
-        student_id: s.student.id,
-        date: today,
-        status: "حاضر",
-        teacher_id: course.teacher_id
-      }));
-      await supabase.from("attendance").upsert(attInserts, { onConflict: 'course_id,student_id,date' });
-    }
+        for (const item of batchItems) {
+          try {
+            staffFetch('/api/push/notify-evaluation', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                student_id: item.student_id,
+                course_id: course.id,
+                project_name: selectedProject.name,
+                score: item.score
+              })
+            }).catch(() => {});
+          } catch (_) {}
+        }
+      }
 
-    vibrateSuccess();
-    alert("✅ تم حفظ التقييمات بنجاح!");
-    setScannedStudents([]);
-    setSavingBatch(false);
-    fetchStats(course);
+      vibrateSuccess();
+      alert("✅ تم حفظ التقييمات بنجاح!");
+      setScannedStudents([]);
+      fetchStats(course);
+    } catch (err: any) {
+      console.error(err);
+      vibrateError();
+      alert("حدث خطأ أثناء حفظ التقييمات: " + (err?.message || err));
+    } finally {
+      setSavingBatch(false);
+    }
   };
 
   // --- MANUAL LOGIC ---
@@ -1263,20 +1317,29 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
 
       const subImages = Array.isArray(sub?.images) ? sub.images : [];
       const primaryUrl = ex?.photo_url || subImages[0]?.url || (typeof subImages[0] === 'string' ? subImages[0] : null);
+      const subNumericScore = (sub && sub.score !== null && sub.score !== undefined && !isNaN(Number(sub.score))) ? Number(sub.score) : null;
+      const evNumericScore = (ex && ex.score !== null && ex.score !== undefined && !isNaN(Number(ex.score))) ? Number(ex.score) : null;
+      const mergedNumericScore = evNumericScore !== null
+        ? (evNumericScore > 0 || subNumericScore === null ? evNumericScore : subNumericScore)
+        : subNumericScore;
 
       if (primaryUrl) {
         if (!ex) {
-          ex = { id: null, score: sub?.score, photo_url: primaryUrl, created_at: sub?.created_at, images: subImages };
+          ex = { id: null, score: mergedNumericScore, photo_url: primaryUrl, created_at: sub?.created_at, images: subImages };
         } else {
+          ex.score = mergedNumericScore;
           ex.photo_url = primaryUrl;
           ex.images = subImages.length > 0 ? subImages : (ex.photo_url ? [{ url: ex.photo_url }] : []);
         }
+      } else if (ex) {
+        ex.score = mergedNumericScore;
       }
 
       vibrateSuccess();
       const attCount = await getAttendanceCount(student.id);
+      const isAlreadyEvaluated = mergedNumericScore !== null;
 
-      if (!ex?.photo_url) {
+      if (!isAlreadyEvaluated && !ex?.photo_url) {
         setNoPhotoWarning({
           student,
           attCount,
@@ -1288,7 +1351,7 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
       }
 
       setTargetStudent({ ...student, attCount, evalRecord: ex });
-      setManualScore(ex && ex.score && ex.score > 0 ? ex.score.toString() : "");
+      setManualScore(mergedNumericScore !== null ? mergedNumericScore.toString() : "");
       setTimeout(() => document.getElementById("manualGradeInput")?.focus(), 100);
     } else {
       setTargetStudent(null);
@@ -1299,88 +1362,125 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
   };
 
   const saveManualEvaluation = async () => {
-    if (!manualScore || isNaN(Number(manualScore)) || !selectedProject || !targetStudent) return;
+    if (manualScore.trim() === "" || isNaN(Number(manualScore)) || !selectedProject || !targetStudent) return;
     
     const scoreNum = Number(manualScore);
-    if (scoreNum > selectedProject.max_score) {
+    if (scoreNum < 0 || scoreNum > selectedProject.max_score) {
       vibrateError();
-      alert(`الدرجة المسموحة لا تتعدى ${selectedProject.max_score}`);
+      alert(`الدرجة المسموحة يجب أن تكون بين 0 و ${selectedProject.max_score}`);
       return;
     }
 
     setSavingManual(true);
-    await supabase.from("evaluations").upsert({
-      course_id: course.id,
-      student_id: targetStudent.id,
-      project_name: selectedProject.name,
-      score: scoreNum,
-      teacher_id: course.teacher_id
-    }, { onConflict: 'course_id,student_id,project_name' });
-
-    if (markAttendanceWithEval) {
-      const today = getTodayLocalDateStr();
-      await supabase.from("attendance").upsert({
-        course_id: course.id,
-        student_id: targetStudent.id,
-        date: today,
-        status: "حاضر",
-        teacher_id: course.teacher_id
-      }, { onConflict: 'course_id,student_id,date' });
-
-      const cachedAtt = getLocalCache(`cache_attendance_${course.id}`);
-      if (cachedAtt) {
-        const nowD = new Date();
-        const sat = new Date(nowD);
-        sat.setDate(nowD.getDate() - ((nowD.getDay() + 1) % 7));
-        const wkKey = `${sat.getFullYear()}-${String(sat.getMonth() + 1).padStart(2, '0')}-${String(sat.getDate()).padStart(2, '0')}`;
-        const baseList = cachedAtt.weekKey === wkKey && Array.isArray(cachedAtt.attendance) ? cachedAtt.attendance : [];
-        const existsInCache = baseList.some((a: any) => String(a.student_id) === String(targetStudent.id) && a.date === today);
-        cachedAtt.weekKey = wkKey;
-        cachedAtt.attendance = existsInCache
-          ? baseList.map((a: any) => (String(a.student_id) === String(targetStudent.id) && a.date === today ? { ...a, status: "حاضر" } : a))
-          : [...baseList, { id: "temp_" + targetStudent.id + "_" + Date.now(), course_id: course.id, student_id: targetStudent.id, date: today, status: "حاضر", teacher_id: course.teacher_id }];
-        setLocalCache(`cache_attendance_${course.id}`, cachedAtt);
-      }
-    }
     try {
-      fetch('/api/push/notify-evaluation', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          student_id: targetStudent.id,
+      const today = getTodayLocalDateStr();
+      let savedOffline = false;
+
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        addToQueue('MANUAL_EVALUATION', {
           course_id: course.id,
+          student_id: targetStudent.id,
           project_name: selectedProject.name,
-          score: scoreNum
-        })
-      }).catch(() => {});
-    } catch (_) {}
-
-    // Send Telegram Notification
-    supabase.auth.getSession().then(({ data: { session } }) => {
-      fetch('/api/bot/notify_eval', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(session?.access_token ? { 'Authorization': `Bearer ${session.access_token}` } : {})
-        },
-        body: JSON.stringify({
-          studentId: targetStudent.id,
-          courseId: course.id,
-          projectName: selectedProject.name,
           score: scoreNum,
-          projectShowScore: selectedProject.show_score
-        })
-      });
-    });
+          teacher_id: course.teacher_id,
+          markAttendance: markAttendanceWithEval,
+          date: today,
+        });
+        savedOffline = true;
+      } else {
+        try {
+          const res = await staffFetch('/api/courses/evaluate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              course_id: course.id,
+              project_name: selectedProject.name,
+              items: [{ student_id: targetStudent.id, student_code: targetStudent.student_code, score: scoreNum }],
+              mark_attendance: markAttendanceWithEval,
+              attendance_date: today,
+            }),
+          });
+          const resData = await res.json().catch(() => ({}));
+          if (!res.ok || !resData.success) {
+            throw new Error(resData.error || resData.message || `تعذر حفظ التقييم على السيرفر (${res.status})`);
+          }
+        } catch (netErr: any) {
+          if (typeof navigator !== "undefined" && !navigator.onLine) {
+            addToQueue('MANUAL_EVALUATION', {
+              course_id: course.id,
+              student_id: targetStudent.id,
+              project_name: selectedProject.name,
+              score: scoreNum,
+              teacher_id: course.teacher_id,
+              markAttendance: markAttendanceWithEval,
+              date: today,
+            });
+            savedOffline = true;
+          } else {
+            throw netErr;
+          }
+        }
+      }
 
-    vibrateSuccess();
-    setSearchInput("");
-    setTargetStudent(null);
-    setManualScore("");
-    setSavingManual(false);
-    fetchStats(course);
-    
-    document.getElementById("manualSearchInput")?.focus();
+      if (markAttendanceWithEval) {
+        const cachedAtt = getLocalCache(`cache_attendance_${course.id}`);
+        if (cachedAtt) {
+          const nowD = new Date();
+          const sat = new Date(nowD);
+          sat.setDate(nowD.getDate() - ((nowD.getDay() + 1) % 7));
+          const wkKey = `${sat.getFullYear()}-${String(sat.getMonth() + 1).padStart(2, '0')}-${String(sat.getDate()).padStart(2, '0')}`;
+          const baseList = cachedAtt.weekKey === wkKey && Array.isArray(cachedAtt.attendance) ? cachedAtt.attendance : [];
+          const existsInCache = baseList.some((a: any) => String(a.student_id) === String(targetStudent.id) && a.date === today);
+          cachedAtt.weekKey = wkKey;
+          cachedAtt.attendance = existsInCache
+            ? baseList.map((a: any) => (String(a.student_id) === String(targetStudent.id) && a.date === today ? { ...a, status: "حاضر" } : a))
+            : [...baseList, { id: "temp_" + targetStudent.id + "_" + Date.now(), course_id: course.id, student_id: targetStudent.id, date: today, status: "حاضر", teacher_id: course.teacher_id }];
+          setLocalCache(`cache_attendance_${course.id}`, cachedAtt);
+        }
+      }
+
+      if (!savedOffline) {
+        try {
+          staffFetch('/api/push/notify-evaluation', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              student_id: targetStudent.id,
+              course_id: course.id,
+              project_name: selectedProject.name,
+              score: scoreNum
+            })
+          }).catch(() => {});
+        } catch (_) {}
+
+        try {
+          staffFetch('/api/bot/notify_eval', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              studentId: targetStudent.id,
+              courseId: course.id,
+              projectName: selectedProject.name,
+              score: scoreNum,
+              projectShowScore: selectedProject.show_score
+            })
+          }).catch(() => {});
+        } catch (_) {}
+      }
+
+      vibrateSuccess();
+      setSearchInput("");
+      setTargetStudent(null);
+      setManualScore("");
+      fetchStats(course);
+      document.getElementById("manualSearchInput")?.focus();
+    } catch (err: any) {
+      console.error(err);
+      vibrateError();
+      alert("حدث خطأ أثناء حفظ التقييم: " + (err?.message || err));
+    } finally {
+      setSavingManual(false);
+    }
   };
 
   const handleManualScoreKeyPress = (e: React.KeyboardEvent) => {
@@ -1401,7 +1501,7 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
 
     try {
       // 1. استدعاء API إعادة التصوير وحذف التسليم من السحابة وقواعد البيانات
-      const res = await fetch("/api/instructor/allow-retake", {
+      const res = await staffFetch("/api/instructor/allow-retake", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -3036,9 +3136,13 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
                   setNoPhotoWarning(null);
                   if (data.mode === 'CAMERA') {
                     setActiveScannedStudent(data.studentWithData);
+                    const prevSc = data.studentWithData?.score;
+                    setCameraScoreInput(prevSc !== null && prevSc !== undefined && !isNaN(Number(prevSc)) ? String(prevSc) : "");
+                    setTimeout(() => document.getElementById("cameraGradeInput")?.focus(), 120);
                   } else {
                     setTargetStudent({ ...data.student, attCount: data.attCount, evalRecord: data.ex });
-                    setManualScore(data.ex && data.ex.score && data.ex.score > 0 ? data.ex.score.toString() : "");
+                    const prevSc = data.ex?.score;
+                    setManualScore(prevSc !== null && prevSc !== undefined && !isNaN(Number(prevSc)) ? String(prevSc) : "");
                     setTimeout(() => document.getElementById("manualGradeInput")?.focus(), 100);
                   }
                 }}

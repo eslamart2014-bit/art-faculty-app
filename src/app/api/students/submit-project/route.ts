@@ -74,21 +74,24 @@ export async function POST(request: Request) {
 
     const projectsList = courseRecord?.custom_week_names?.__projects__ || [];
     const matchedProj = projectsList.find((p: any) => (p.name || p.title || '').trim() === project_name.trim());
+    const canonicalProjectName = matchedProj
+      ? String(matchedProj.name || matchedProj.title).trim()
+      : project_name.trim();
 
     let existingEval: any = null;
     try {
-      const { data: evData } = await supabaseAdmin
+      const { data: evRows } = await supabaseAdmin
         .from('evaluations')
-        .select('score')
+        .select('id, score, project_name')
         .eq('course_id', course_id)
-        .eq('student_id', studentRecord.id)
-        .eq('project_name', project_name)
-        .maybeSingle();
-      existingEval = evData;
+        .eq('student_id', studentRecord.id);
+      existingEval = (evRows || []).find(
+        (r: any) => String(r.project_name || '').trim() === canonicalProjectName
+      ) || null;
     } catch (e) {}
 
     const existingScore =
-      existingEval && existingEval.score !== null && existingEval.score !== undefined && !isNaN(Number(existingEval.score)) && Number(existingEval.score) > 0
+      existingEval && existingEval.score !== null && existingEval.score !== undefined && !isNaN(Number(existingEval.score))
         ? Number(existingEval.score)
         : null;
 
@@ -250,17 +253,23 @@ export async function POST(request: Request) {
       ? (stage2Enabled ? hasS2AfterUpload : (stage1Enabled ? hasS1AfterUpload : true))
       : true;
 
-    const revealedScore = existingScore !== null && uploadSatisfiedForGrade ? existingScore : null;
-    const effectiveSubStatus = revealedScore !== null ? 'evaluated' : 'pending_evaluation';
+    const prevSubScore =
+      existingSub && existingSub.score !== null && existingSub.score !== undefined && !isNaN(Number(existingSub.score))
+        ? Number(existingSub.score)
+        : null;
+    const preservedScore = existingScore !== null ? existingScore : prevSubScore;
+    const revealedScore = preservedScore;
+    const effectiveSubStatus = preservedScore !== null ? 'evaluated' : 'pending_evaluation';
 
     if (existingSub) {
       try {
         const { data: updatedSub } = await supabaseAdmin
           .from('student_submissions')
           .update({
+            project_name: canonicalProjectName,
             images: mergedAllImages,
             status: effectiveSubStatus,
-            ...(revealedScore !== null ? { score: revealedScore } : {}),
+            ...(preservedScore !== null ? { score: preservedScore } : {}),
           })
           .eq('id', existingSub.id)
           .select('*')
@@ -269,7 +278,7 @@ export async function POST(request: Request) {
       } catch (e) {}
 
       if (!newSub) {
-        newSub = { ...existingSub, images: mergedAllImages, status: effectiveSubStatus, ...(revealedScore !== null ? { score: revealedScore } : {}) };
+        newSub = { ...existingSub, project_name: canonicalProjectName, images: mergedAllImages, status: effectiveSubStatus, ...(preservedScore !== null ? { score: preservedScore } : {}) };
       }
     } else {
       const subPayload = {
@@ -278,10 +287,10 @@ export async function POST(request: Request) {
         student_name: studentFullName,
         course_id,
         course_name,
-        project_name,
+        project_name: canonicalProjectName,
         images: processedImages,
         status: effectiveSubStatus,
-        score: revealedScore,
+        score: preservedScore,
         created_at: new Date().toISOString(),
       };
 
@@ -300,19 +309,46 @@ export async function POST(request: Request) {
     }
 
     try {
-      await supabaseAdmin.from('evaluations').upsert(
-        {
-          course_id,
-          student_id: studentRecord.id,
-          project_name,
-          score: existingScore,
-          teacher_id: courseRecord?.teacher_id || null,
+      // Re-fetch latest evaluation row right before writing so a concurrent studio scan is NEVER overwritten!
+      const { data: latestEvRows } = await supabaseAdmin
+        .from('evaluations')
+        .select('id, score, project_name')
+        .eq('course_id', course_id)
+        .eq('student_id', studentRecord.id);
+      const latestEv = (latestEvRows || []).find(
+        (r: any) => String(r.project_name || '').trim() === canonicalProjectName
+      );
+
+      if (latestEv) {
+        // Update ONLY photo_url & ai_status — NEVER overwrite an existing professor score with null!
+        const updatePayload: any = {
+          project_name: canonicalProjectName,
           photo_url: primaryPhotoUrl,
           ai_status: processedImages[0]?.dhash ? `hash:${processedImages[0].dhash}` : 'submitted_via_portal',
-          created_at: new Date().toISOString(),
-        },
-        { onConflict: 'course_id,student_id,project_name' }
-      );
+          updated_at: new Date().toISOString(),
+        };
+        if ((latestEv.score === null || latestEv.score === undefined) && preservedScore !== null) {
+          updatePayload.score = preservedScore;
+        }
+        await supabaseAdmin
+          .from('evaluations')
+          .update(updatePayload)
+          .eq('id', latestEv.id);
+      } else {
+        await supabaseAdmin.from('evaluations').upsert(
+          {
+            course_id,
+            student_id: studentRecord.id,
+            project_name: canonicalProjectName,
+            score: preservedScore,
+            teacher_id: courseRecord?.teacher_id || null,
+            photo_url: primaryPhotoUrl,
+            ai_status: processedImages[0]?.dhash ? `hash:${processedImages[0].dhash}` : 'submitted_via_portal',
+            created_at: new Date().toISOString(),
+          },
+          { onConflict: 'course_id,student_id,project_name' }
+        );
+      }
     } catch (evalErr) {
       console.warn('Evaluations upsert warning:', evalErr);
     }

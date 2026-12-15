@@ -1,6 +1,7 @@
 import { useState, useEffect } from "react";
 import { supabase } from "@/lib/core/supabase";
 import { User, Check, Palette, X } from "lucide-react";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
 
 interface ProfileModalProps {
   isOpen: boolean;
@@ -48,13 +49,10 @@ export default function ProfileModal({ isOpen, onClose, user, onUpdateProfile }:
     } else {
       // 2. If blocked by RLS (e.g. admin editing user or impersonating), fallback to admin API
       try {
-        const { data: { session } } = await supabase.auth.getSession();
-        const token = session?.access_token || "";
-        const res = await fetch("/api/admin/users", {
+        const res = await staffFetch("/api/admin/users", {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "Authorization": `Bearer ${token}`
           },
           body: JSON.stringify({
             action: "update_user_degree",

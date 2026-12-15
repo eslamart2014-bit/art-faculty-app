@@ -199,13 +199,31 @@ export async function requireStaff(
 ): Promise<Guard<StaffContext>> {
   const ctx = await getStaffContext(request);
   if (!ctx) {
-    return { ok: false, response: NextResponse.json({ error: 'غير مصرح' }, { status: 401 }) };
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { success: false, error: 'غير مصرح — انتهت الجلسة، يرجى إعادة تسجيل الدخول', message: 'انتهت الجلسة، يرجى إعادة تسجيل الدخول' },
+        { status: 401 }
+      ),
+    };
   }
   if (options?.admin && !ctx.isAdmin) {
-    return { ok: false, response: NextResponse.json({ error: 'صلاحيات غير كافية' }, { status: 403 }) };
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { success: false, error: 'صلاحيات غير كافية', message: 'صلاحيات غير كافية لتنفيذ هذا الإجراء' },
+        { status: 403 }
+      ),
+    };
   }
   if (options?.coordinator && !ctx.isCoordinator) {
-    return { ok: false, response: NextResponse.json({ error: 'صلاحيات غير كافية' }, { status: 403 }) };
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { success: false, error: 'صلاحيات غير كافية', message: 'صلاحيات غير كافية لتنفيذ هذا الإجراء' },
+        { status: 403 }
+      ),
+    };
   }
   return { ok: true, ctx };
 }

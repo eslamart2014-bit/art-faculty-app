@@ -63,6 +63,7 @@ import {
 } from "@/lib/courses/controlSheetEngine";
 import { getTermAndWeekInfo } from "@/lib/core/termHelper";
 import { getCurrentWeekRange } from "@/lib/core/dateHelpers";
+import { ARABIC_WEEK_ORDINALS, formatLocalDateKey, resolveOfficialTermBounds } from "@/lib/core/termHelper";
 import { getStudentTag } from "@/lib/students/studentTagsHelper";
 import { formatInstructorTitle } from "@/lib/courses/academicHelper";
 
@@ -250,9 +251,6 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         }
       }
 
-      // Attendance
-      setAttendance(allAttendance || []);
-
       // Projects (exclude archived projects so Control/Raw sums are 100% accurate!)
       const projData = (courseData?.custom_week_names?.__projects__ || []).filter((p: any) => !p.is_archived);
       setProjects(projData);
@@ -260,54 +258,42 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
       // Evaluations
       setEvaluations(allEvaluations || []);
 
-      // Generate Weeks List based on official term start date from public settings
+      // Generate Weeks List & bound Attendance based on official term start & end dates from public settings
       if (courseData) {
         const systemTerms = systemTermsRes;
+        const bounds = resolveOfficialTermBounds(systemTerms, courseData.created_at);
+        const termStart = new Date(bounds.termStartWeekSaturday);
 
-        const arabicNumbers = ["الأول", "الثاني", "الثالث", "الرابع", "الخامس", "السادس", "السابع", "الثامن", "التاسع", "العاشر", "الحادي عشر", "الثاني عشر", "الثالث عشر", "الرابع عشر", "الخامس عشر", "السادس عشر", "السابع عشر", "الثامن عشر", "التاسع عشر", "العشرون"];
-        
-        let termStartDateStr: string | null = null;
-        const courseCreatedAt = courseData.created_at ? new Date(courseData.created_at) : new Date();
+        const lastWeekFriday = new Date(bounds.effectiveLastWeekSaturday);
+        lastWeekFriday.setDate(lastWeekFriday.getDate() + 6);
+        const maxOfficialDateStr = bounds.termEnd ? formatLocalDateKey(lastWeekFriday) : null;
+        const minOfficialDateStr = bounds.termStartStr;
 
-        if (systemTerms) {
-          const t2s = systemTerms.term2_start;
-          const t1s = systemTerms.term1_start;
-          if (t2s && (courseCreatedAt >= new Date(t2s + "T00:00:00") || new Date() >= new Date(t2s + "T00:00:00"))) {
-            termStartDateStr = t2s;
-          } else if (t1s) {
-            termStartDateStr = t1s;
-          }
-        }
-
-        let startRefDate: Date;
-        if (termStartDateStr) {
-          const [y, m, d] = termStartDateStr.split('-').map(Number);
-          startRefDate = new Date(y, m - 1, d, 0, 0, 0);
-        } else {
-          startRefDate = courseData.created_at ? new Date(courseData.created_at) : new Date();
-        }
-
-        const dayOfWeek = startRefDate.getDay();
-        const daysToSubtract = (dayOfWeek + 1) % 7; 
-        const termStart = new Date(startRefDate);
-        termStart.setDate(startRefDate.getDate() - daysToSubtract);
-        termStart.setHours(0,0,0,0);
-
-        const { startOfWeek: currentWeekStart } = getCurrentWeekRange();
-
-        let maxAttDate = new Date(currentWeekStart);
-        (allAttendance || []).forEach((a: any) => {
-          if (a.date) {
-            const [ay, am, ad] = a.date.split('-').map(Number);
-            const d = new Date(ay, am - 1, ad);
-            const dow = d.getDay();
-            const sub = (dow + 1) % 7;
-            const s = new Date(d);
-            s.setDate(d.getDate() - sub);
-            s.setHours(0, 0, 0, 0);
-            if (s > maxAttDate) maxAttDate = s;
-          }
+        const officialAttendance = (allAttendance || []).filter((a: any) => {
+          const dStr = String(a?.date || "").slice(0, 10);
+          if (!dStr) return false;
+          if (dStr < minOfficialDateStr) return false;
+          if (maxOfficialDateStr && dStr > maxOfficialDateStr) return false;
+          return true;
         });
+        setAttendance(officialAttendance);
+
+        let maxAttDate = new Date(bounds.effectiveLastWeekSaturday);
+        // Only extend past effectiveLastWeekSaturday when NO official term end date is set by Admin
+        if (!bounds.termEnd) {
+          (allAttendance || []).forEach((a: any) => {
+            if (a.date) {
+              const [ay, am, ad] = a.date.split('-').map(Number);
+              const d = new Date(ay, am - 1, ad);
+              const dow = d.getDay();
+              const sub = (dow + 1) % 7;
+              const s = new Date(d);
+              s.setDate(d.getDate() - sub);
+              s.setHours(0, 0, 0, 0);
+              if (s > maxAttDate) maxAttDate = s;
+            }
+          });
+        }
 
         const weeksList = [];
         let current = new Date(termStart);
@@ -334,7 +320,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
             ? `من ${sDay} إلى ${eDay} / ${eMonth}`
             : `من ${sDay}/${sMonth} إلى ${eDay}/${eMonth}`;
 
-          const defaultName = `الأسبوع ${arabicNumbers[index] || (index + 1)}`;
+          const defaultName = `الأسبوع ${ARABIC_WEEK_ORDINALS[index] || (index + 1)}`;
           const name = courseData.custom_week_names?.[key] || defaultName;
 
           weeksList.push({
@@ -371,6 +357,8 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         }
 
         setWeeks(weeksList);
+      } else {
+        setAttendance(allAttendance || []);
       }
 
       // Initialize weights & saved control settings + last dispatched package

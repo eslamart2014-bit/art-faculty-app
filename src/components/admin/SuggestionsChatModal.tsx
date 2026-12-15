@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useRef } from "react";
 import { supabase } from "@/lib/core/supabase";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
 import {
   MessageSquare,
   Inbox,
@@ -151,7 +152,7 @@ export default function SuggestionsChatModal({ isOpen, onClose, user }: Suggesti
   const fetchComplaints = async () => {
     setLoadingComplaints(true);
     try {
-      const res = await fetch("/api/admin/portal/complaints");
+      const res = await staffFetch("/api/admin/portal/complaints");
       const data = await res.json();
       if (data && data.complaints) {
         setComplaintsList(data.complaints);
@@ -173,7 +174,7 @@ export default function SuggestionsChatModal({ isOpen, onClose, user }: Suggesti
 
     setSendingReplyId(complaintId);
     try {
-      const res = await fetch("/api/admin/portal/reply-complaint", {
+      const res = await staffFetch("/api/admin/portal/reply-complaint", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

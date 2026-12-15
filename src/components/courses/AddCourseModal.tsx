@@ -3,6 +3,8 @@
 import { useState, useEffect } from "react";
 import { BookOpen, Check, X } from "lucide-react";
 import { supabase } from "@/lib/core/supabase";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
+import { getAcademicYearVariants } from "@/lib/students/codeHelper";
 
 interface AddCourseModalProps {
   isOpen: boolean;
@@ -77,13 +79,14 @@ export default function AddCourseModal({ isOpen, onClose, user, onCourseAdded }:
     setLoadingSections(true);
     let all: any[] = [];
     let from = 0;
+    const yearVariants = getAcademicYearVariants(year);
 
-    // 1. First fetch active students in this academic year with pagination
+    // 1. First fetch active students in this academic year (matching all spelling variants) with pagination
     while (true) {
       const { data, error } = await supabase
         .from("students")
         .select("section")
-        .eq("academic_year", year)
+        .in("academic_year", yearVariants.length > 0 ? yearVariants : [year])
         .eq("is_active", true)
         .range(from, from + 999);
       if (error || !data || data.length === 0) break;
@@ -99,7 +102,7 @@ export default function AddCourseModal({ isOpen, onClose, user, onCourseAdded }:
         const { data, error } = await supabase
           .from("students")
           .select("section")
-          .eq("academic_year", year)
+          .in("academic_year", yearVariants.length > 0 ? yearVariants : [year])
           .range(from, from + 999);
         if (error || !data || data.length === 0) break;
         all = all.concat(data);
@@ -157,7 +160,7 @@ export default function AddCourseModal({ isOpen, onClose, user, onCourseAdded }:
 
     setSaving(true);
     try {
-      const res = await fetch("/api/courses/save", {
+      const res = await staffFetch("/api/courses/save", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -169,11 +172,11 @@ export default function AddCourseModal({ isOpen, onClose, user, onCourseAdded }:
         })
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       setSaving(false);
 
       if (!res.ok || !data.success) {
-        alert("حدث خطأ أثناء حفظ المقرر: " + (data.message || "خطأ غير معروف في السيرفر"));
+        alert("حدث خطأ أثناء حفظ المقرر: " + (data.message || data.error || `خطأ في السيرفر (${res.status})`));
       } else {
         alert("تم حفظ المقرر بنجاح!");
         onCourseAdded();
@@ -181,7 +184,7 @@ export default function AddCourseModal({ isOpen, onClose, user, onCourseAdded }:
       }
     } catch (err: any) {
       setSaving(false);
-      alert("فشل الاتصال بالسيرفر لحفظ المقرر: " + (err.message || "تأكد من اتصالك بالإنترنت"));
+      alert("فشل الاتصال بالسيرفر لحفظ المقرر: " + (err?.message || "تأكد من اتصالك بالإنترنت"));
     }
   };
 

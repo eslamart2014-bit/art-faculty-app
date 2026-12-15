@@ -190,6 +190,23 @@ export default function AdvancedSettingsModal({ isOpen, onClose, user, onOpenRos
     if (error) {
       alert("حدث خطأ أثناء الحفظ");
     } else {
+      try {
+        const updatedTerms = {
+          term1_start: term1Start || null,
+          term2_start: term2Start || null,
+          term1_end: term1End || null,
+          term2_end: term2End || null,
+        };
+        localStorage.setItem("cached_system_settings", JSON.stringify(updatedTerms));
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith("cache_attendance_")) {
+            const parsed = JSON.parse(localStorage.getItem(k) || "{}");
+            localStorage.setItem(k, JSON.stringify({ ...parsed, systemTerms: updatedTerms }));
+          }
+        }
+        window.dispatchEvent(new Event("refreshData"));
+      } catch {}
       alert("تم الحفظ بنجاح!");
     }
     setLoading(false);

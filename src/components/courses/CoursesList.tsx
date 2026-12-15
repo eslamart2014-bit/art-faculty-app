@@ -3,8 +3,10 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/core/supabase";
-import { AlertTriangle, Calendar, Camera, CheckCircle2, Download, Edit3, MoreVertical, PinOff, RefreshCw, Settings, Trash2, Users, Zap } from "lucide-react";
+import { AlertTriangle, Calendar, Camera, CheckCircle2, Download, Edit3, Layers, MoreVertical, PinOff, RefreshCw, Settings, Trash2, Users, Zap } from "lucide-react";
 import { forceDownloadFacultyOfflinePack } from "@/lib/admin/preloadFacultyData";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
+import ManageCourseSectionsModal from "@/components/courses/ManageCourseSectionsModal";
 
 interface CoursesListProps {
   user: any;
@@ -53,6 +55,7 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
   const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
   const [courseToRename, setCourseToRename] = useState<any>(null);
   const [newName, setNewName] = useState("");
+  const [courseToManageSections, setCourseToManageSections] = useState<any>(null);
   const [courseToDelete, setCourseToDelete] = useState<any>(null);
   const [courseToShare, setCourseToShare] = useState<any>(null);
   const [colleagueName, setColleagueName] = useState("");
@@ -261,7 +264,7 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
     try { localStorage.setItem(`cached_courses_${user.id}`, JSON.stringify(updatedCourses)); } catch (e) {}
     
     try {
-      await fetch('/api/courses/manage', {
+      await staffFetch('/api/courses/manage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'update_custom', course_id: course.id, custom_week_names: updatedCustom })
@@ -289,7 +292,7 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
     setCourseToRename(null);
 
     try {
-      await fetch('/api/courses/manage', {
+      await staffFetch('/api/courses/manage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'rename', course_id: cId, name: newName })
@@ -321,7 +324,7 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
     });
 
     try {
-      await fetch('/api/courses/manage', {
+      await staffFetch('/api/courses/manage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'update_custom', course_id: cId, custom_week_names: updatedCustom })
@@ -332,7 +335,7 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
     
     // تفريغ وحذف كافة صور وتسليمات المقرر من سحابة التخزين تلقائياً
     try {
-      await fetch('/api/courses/delete-media', {
+      await staffFetch('/api/courses/delete-media', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ course_id: cId })
@@ -351,7 +354,7 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
 
     setCourses(courses.filter(c => c.id !== cId));
     try {
-      await fetch('/api/courses/manage', {
+      await staffFetch('/api/courses/manage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'update_custom', course_id: cId, custom_week_names: updatedCustom })
@@ -370,7 +373,7 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
 
     setCourses(courses.filter(c => c.id !== cId));
     try {
-      await fetch('/api/courses/manage', {
+      await staffFetch('/api/courses/manage', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ action: 'update_shared', course_id: cId, shared_with: newShared })
@@ -805,6 +808,19 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
                       <span>تعديل اسم المقرر</span>
                     </div>
                     <div
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setActiveMenuId(null);
+                        setCourseToManageSections(course);
+                      }}
+                      style={{ padding: "11px 14px", cursor: "pointer", borderBottom: "1px solid var(--border)", fontSize: "13px", color: "var(--text)", display: "flex", alignItems: "center", gap: "8px", fontWeight: 500 }}
+                      onMouseOver={(e) => e.currentTarget.style.background = "var(--surface-hover)"}
+                      onMouseOut={(e) => e.currentTarget.style.background = "transparent"}
+                    >
+                      <Layers size={14} strokeWidth={1.5} color="var(--accent-ink)" />
+                      <span>إدارة السكاشن</span>
+                    </div>
+                    <div
                       onClick={(e) => togglePinAttendance(e, course)}
                       style={{ padding: "11px 14px", cursor: "pointer", borderBottom: "1px solid var(--border)", fontSize: "13px", color: "var(--text)", display: "flex", alignItems: "center", gap: "8px", fontWeight: 500 }}
                       onMouseOver={(e) => e.currentTarget.style.background = "var(--surface-hover)"}
@@ -980,6 +996,22 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
           </div>
         </div>
       )}
+
+      {/* Manage Course Sections Modal */}
+      <ManageCourseSectionsModal
+        isOpen={Boolean(courseToManageSections)}
+        course={courseToManageSections}
+        onClose={() => setCourseToManageSections(null)}
+        onUpdated={(updated) => {
+          setCourses((prev) => {
+            const next = prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c));
+            try {
+              localStorage.setItem(`cached_courses_${user.id}`, JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+        }}
+      />
     </div>
   );
 }

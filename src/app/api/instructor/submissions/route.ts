@@ -181,10 +181,29 @@ export async function GET(request: Request) {
             return activeProjectMap.has(`${e.course_id}:::${pName}`);
           });
 
+          // مزامنة الدرجة المرصودة من جدول evaluations إلى تسليمات الطالب المعروضة
+          const evalByCourseProj = new Map<string, any>();
+          validEvalRecords.forEach((ev: any) => {
+            evalByCourseProj.set(`${ev.course_id}:::${(ev.project_name || '').trim()}`, ev);
+          });
+          const mergedStudentSubs = validStudentSubs.map((s: any) => {
+            const ev = evalByCourseProj.get(`${s.course_id}:::${(s.project_name || '').trim()}`);
+            const evHasScore = ev && ev.score !== null && ev.score !== undefined && !isNaN(Number(ev.score));
+            const subHasScore = s.score !== null && s.score !== undefined && !isNaN(Number(s.score));
+            const resolvedScore = evHasScore
+              ? (Number(ev.score) > 0 || !subHasScore ? Number(ev.score) : Number(s.score))
+              : (subHasScore ? Number(s.score) : null);
+            return {
+              ...s,
+              score: resolvedScore,
+              status: resolvedScore !== null ? 'evaluated' : s.status,
+            };
+          });
+
           studentResults.push({
             student: st,
             account: accountInfo,
-            submissions: validStudentSubs,
+            submissions: mergedStudentSubs,
             evaluations: validEvalRecords,
           });
         }
@@ -234,31 +253,65 @@ export async function GET(request: Request) {
         }
       });
 
-      // جلب صور الأعمال المسجلة في جدول evaluations لنفس المقرر والمشروع
+      // جلب صور ودرجات الأعمال المسجلة في جدول evaluations لنفس المقرر والمشروع ودمجها مع التسليمات
       try {
         const { data: legacyEvals } = await supabaseAdmin
           .from('evaluations')
           .select('*, students(full_name, student_code, section, academic_year)')
-          .eq('course_id', courseId)
-          .eq('project_name', projectName);
+          .eq('course_id', courseId);
 
-        if (legacyEvals && legacyEvals.length > 0) {
-          legacyEvals.forEach((ev: any) => {
-            const code = ev.students?.student_code;
-            if (code && !submissions.some(s => s.student_code === code)) {
-              submissions.push({
-                id: ev.id,
-                student_code: code,
-                student_name: ev.students?.full_name || 'طالب',
-                section: ev.students?.section || '1',
-                academic_year: ev.students?.academic_year || '',
-                course_id: courseId,
-                project_name: projectName,
-                images: ev.photo_url ? [{ url: ev.photo_url, dhash: ev.ai_status || '' }] : [],
-                status: ev.score !== null ? 'graded' : 'pending_evaluation',
-                score: ev.score,
-                created_at: ev.created_at,
-              });
+        const matchingEvals = (legacyEvals || []).filter(
+          (ev: any) => String(ev.project_name || '').trim() === cleanProjectName
+        );
+
+        if (matchingEvals.length > 0) {
+          const subByCode = new Map<string, number>();
+          submissions.forEach((s: any, idx: number) => {
+            if (s.student_code) subByCode.set(String(s.student_code).trim(), idx);
+          });
+
+          matchingEvals.forEach((ev: any) => {
+            const code = ev.students?.student_code ? String(ev.students.student_code).trim() : '';
+            if (!code) return;
+
+            const evHasScore = ev.score !== null && ev.score !== undefined && !isNaN(Number(ev.score));
+            const existingIdx = subByCode.get(code);
+
+            if (existingIdx !== undefined) {
+              const existingSub = submissions[existingIdx];
+              const subHasScore = existingSub.score !== null && existingSub.score !== undefined && !isNaN(Number(existingSub.score));
+              const mergedScore = evHasScore
+                ? (Number(ev.score) > 0 || !subHasScore ? Number(ev.score) : Number(existingSub.score))
+                : (subHasScore ? Number(existingSub.score) : null);
+
+              submissions[existingIdx] = {
+                ...existingSub,
+                score: mergedScore,
+                status: mergedScore !== null ? 'graded' : existingSub.status,
+                images:
+                  Array.isArray(existingSub.images) && existingSub.images.length > 0
+                    ? existingSub.images
+                    : ev.photo_url
+                    ? [{ url: ev.photo_url, dhash: ev.ai_status || '' }]
+                    : [],
+              };
+            } else if (ev.photo_url || evHasScore) {
+              // إظهار الأعمال المرفوعة سابقاً (أو المرصود لها صورة في جدول التقييمات)
+              if (ev.photo_url) {
+                submissions.push({
+                  id: ev.id,
+                  student_code: code,
+                  student_name: ev.students?.full_name || 'طالب',
+                  section: ev.students?.section || '1',
+                  academic_year: ev.students?.academic_year || '',
+                  course_id: courseId,
+                  project_name: cleanProjectName,
+                  images: ev.photo_url ? [{ url: ev.photo_url, dhash: ev.ai_status || '' }] : [],
+                  status: evHasScore ? 'graded' : 'pending_evaluation',
+                  score: evHasScore ? Number(ev.score) : null,
+                  created_at: ev.created_at,
+                });
+              }
             }
           });
         }

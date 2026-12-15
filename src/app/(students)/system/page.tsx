@@ -358,21 +358,24 @@ export default function SystemPage() {
         }) || (!!ev?.photo_url && !ev.photo_url.includes('undefined') && !ev.photo_url.includes('null'));
 
         const portalEnabled = proj.portalEnabled !== false;
+        const showScore = proj.showScore !== false;
         const stage1Enabled = proj.stage1Enabled !== false;
         const stage2Enabled = proj.stage2Enabled !== false;
         const hasStage1Image = proj.hasStage1Image ?? (hasValidImage && (subImgList.some((i: any) => typeof i === 'string' || i?.stage === 'stage1' || !i?.stage) || (!!ev?.photo_url && subImgList.length === 0)));
         const hasStage2Image = proj.hasStage2Image ?? (hasValidImage && subImgList.some((i: any) => typeof i === 'object' && i?.stage === 'stage2'));
 
-        const uploadSatisfiedForGrade = !portalEnabled
-          ? true
-          : (proj.multiStageEnabled
-              ? (stage2Enabled ? hasStage2Image : (stage1Enabled ? hasStage1Image : hasValidImage))
-              : hasValidImage);
+        const evHasScore = !!(ev && ev.score !== null && ev.score !== undefined && !isNaN(Number(ev.score)));
+        const subHasScore = !!(sub && sub.score !== null && sub.score !== undefined && !isNaN(Number(sub.score)));
+        const projHasScore = !!(proj.score !== null && proj.score !== undefined && !isNaN(Number(proj.score)));
+        const resolvedRawScore = projHasScore
+          ? Number(proj.score)
+          : evHasScore
+          ? (Number(ev.score) > 0 || !subHasScore ? Number(ev.score) : Number(sub.score))
+          : (subHasScore ? Number(sub.score) : null);
 
-        const rawHasScore = !!((ev && ev.score !== null && ev.score !== undefined && !isNaN(Number(ev.score)) && Number(ev.score) > 0) || (proj.score !== null && proj.score !== undefined && !isNaN(Number(proj.score)) && Number(proj.score) > 0 && proj.status === 'evaluated'));
-        const isGraded = rawHasScore && uploadSatisfiedForGrade;
-        const isScoreLockedByUpload = !!(proj.isScoreLockedByUpload || (rawHasScore && !uploadSatisfiedForGrade));
-        const score = isGraded ? (ev?.score ?? proj.score) : null;
+        const isGraded = Boolean(proj.isGraded || resolvedRawScore !== null);
+        const isScoreLockedByUpload = false;
+        const score = isGraded && showScore && resolvedRawScore !== null ? resolvedRawScore : null;
         const isSubmitted = hasValidImage;
         const isFullySubmitted = !portalEnabled
           ? (isSubmitted || isGraded)
@@ -388,8 +391,9 @@ export default function SystemPage() {
           instructorTitle: course.instructorTitle || "أستاذ المقرر",
           instructorName: course.instructorName,
           portalEnabled,
+          showScore,
           submission: sub,
-          evaluation: isGraded ? ev : null,
+          evaluation: isGraded ? (ev ? { ...ev, score } : null) : null,
           stage1Enabled,
           stage2Enabled,
           isGraded,
@@ -412,7 +416,7 @@ export default function SystemPage() {
   }, [allStudentProjects, projectCourseFilter]);
 
   const { requiredProjects, submittedProjects } = useMemo(() => {
-    const req = courseFilteredProjects.filter((p: any) => p.portalEnabled !== false && !p.isFullySubmitted);
+    const req = courseFilteredProjects.filter((p: any) => p.portalEnabled !== false && !p.isFullySubmitted && !p.isGraded);
     const sub = courseFilteredProjects.filter((p: any) => p.isSubmitted || p.isFullySubmitted || p.isGraded || p.portalEnabled === false);
     return { requiredProjects: req, submittedProjects: sub };
   }, [courseFilteredProjects]);
@@ -1397,23 +1401,31 @@ export default function SystemPage() {
               return !!u && !u.includes('undefined') && !u.includes('null') && !u.startsWith('/api/media/undefined');
             }) || (!!ev?.photo_url && !ev.photo_url.includes('undefined') && !ev.photo_url.includes('null'));
 
+            const portalEnabled = found.portalEnabled !== false;
+            const showScore = found.showScore !== false;
             const stage1Enabled = found.stage1Enabled !== false;
             const stage2Enabled = found.stage2Enabled !== false;
             const hasStage1Image = found.hasStage1Image ?? (hasValidImage && (subImgList.some((i: any) => typeof i === 'string' || i?.stage === 'stage1' || !i?.stage) || (!!ev?.photo_url && subImgList.length === 0)));
             const hasStage2Image = found.hasStage2Image ?? (hasValidImage && subImgList.some((i: any) => typeof i === 'object' && i?.stage === 'stage2'));
 
-            const uploadSatisfiedForGrade = found.multiStageEnabled
-              ? (stage2Enabled ? hasStage2Image : (stage1Enabled ? hasStage1Image : hasValidImage))
-              : hasValidImage;
+            const evHasScore = !!(ev && ev.score !== null && ev.score !== undefined && !isNaN(Number(ev.score)));
+            const subHasScore = !!(sub && sub.score !== null && sub.score !== undefined && !isNaN(Number(sub.score)));
+            const foundHasScore = !!(found.score !== null && found.score !== undefined && !isNaN(Number(found.score)));
+            const resolvedRawScore = foundHasScore
+              ? Number(found.score)
+              : evHasScore
+              ? (Number(ev.score) > 0 || !subHasScore ? Number(ev.score) : Number(sub.score))
+              : (subHasScore ? Number(sub.score) : null);
 
-            const rawHasScore = !!((ev && ev.score !== null && ev.score !== undefined && !isNaN(Number(ev.score)) && Number(ev.score) > 0) || (found.score !== null && found.score !== undefined && !isNaN(Number(found.score)) && Number(found.score) > 0 && found.status === 'evaluated'));
-            const isGraded = rawHasScore && uploadSatisfiedForGrade;
-            const isScoreLockedByUpload = !!(found.isScoreLockedByUpload || (rawHasScore && !uploadSatisfiedForGrade));
-            const score = isGraded ? (ev?.score ?? found.score) : null;
+            const isGraded = Boolean(found.isGraded || resolvedRawScore !== null);
+            const isScoreLockedByUpload = false;
+            const score = isGraded && showScore && resolvedRawScore !== null ? resolvedRawScore : null;
             const isSubmitted = hasValidImage;
-            const isFullySubmitted = found.multiStageEnabled
-              ? ((stage1Enabled ? hasStage1Image : true) && (stage2Enabled ? hasStage2Image : true) && ((stage1Enabled || stage2Enabled) ? true : hasValidImage))
-              : isSubmitted;
+            const isFullySubmitted = !portalEnabled
+              ? (isSubmitted || isGraded)
+              : (found.multiStageEnabled
+                  ? ((stage1Enabled ? hasStage1Image : true) && (stage2Enabled ? hasStage2Image : true) && ((stage1Enabled || stage2Enabled) ? true : hasValidImage))
+                  : isSubmitted);
 
             setSelectedProjectForView({
               ...found,
@@ -1422,8 +1434,10 @@ export default function SystemPage() {
               academicYear: c.academicYear,
               instructorTitle: c.instructorTitle || "أستاذ المقرر",
               instructorName: c.instructorName,
+              portalEnabled,
+              showScore,
               submission: sub,
-              evaluation: isGraded ? ev : null,
+              evaluation: isGraded ? (ev ? { ...ev, score } : null) : null,
               stage1Enabled,
               stage2Enabled,
               hasStage1Image,
