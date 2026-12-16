@@ -101,13 +101,31 @@ export function verifyStaffSessionToken(token: string | null | undefined): Staff
 const staffCache = new Map<string, { ctx: StaffContext; expires: number }>();
 const STAFF_CACHE_TTL_MS = 60_000;
 const STAFF_CACHE_MAX = 500;
+const staffLastSeenTouch = new Map<string, number>();
+const LAST_SEEN_TOUCH_TTL_MS = 45_000;
+
+function touchStaffLastSeen(userId: string) {
+  const now = Date.now();
+  const prev = staffLastSeenTouch.get(userId) || 0;
+  if (now - prev < LAST_SEEN_TOUCH_TTL_MS) return;
+  staffLastSeenTouch.set(userId, now);
+  Promise.resolve(
+    supabaseAdmin
+      .from('profiles')
+      .update({ last_seen: new Date(now).toISOString() })
+      .eq('id', userId)
+  ).catch(() => {});
+}
 
 export async function getStaffContext(request: Request): Promise<StaffContext | null> {
   const token = getBearerToken(request) || parseCookies(request.headers.get('cookie'))[STAFF_COOKIE];
   if (!token) return null;
 
   const cached = staffCache.get(token);
-  if (cached && cached.expires > Date.now()) return cached.ctx;
+  if (cached && cached.expires > Date.now()) {
+    touchStaffLastSeen(cached.ctx.user.id);
+    return cached.ctx;
+  }
 
   let targetUserId: string | null = null;
   let userEmail: string | null = null;
@@ -190,6 +208,7 @@ export async function getStaffContext(request: Request): Promise<StaffContext | 
     if (staffCache.size >= STAFF_CACHE_MAX) staffCache.clear();
   }
   staffCache.set(token, { ctx, expires: Date.now() + STAFF_CACHE_TTL_MS });
+  touchStaffLastSeen(targetUserId);
   return ctx;
 }
 

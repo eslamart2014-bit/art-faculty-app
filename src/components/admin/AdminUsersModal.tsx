@@ -15,6 +15,7 @@ import {
   Pause,
   Pencil,
   Play,
+  RefreshCw,
   Save,
   Shield,
   Star,
@@ -27,6 +28,7 @@ import {
   Zap
 } from "lucide-react";
 import { normalizeAcademicDegree } from "@/lib/courses/academicHelper";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
 
 interface AdminUsersModalProps {
   isOpen: boolean;
@@ -65,20 +67,47 @@ export default function AdminUsersModal({ isOpen, onClose, adminUser, onImperson
   const [editDegree, setEditDegree] = useState<string>('م');
   const [editFullName, setEditFullName] = useState<string>('');
   const [savingEdit, setSavingEdit] = useState<boolean>(false);
+  const [sortByActivity, setSortByActivity] = useState<boolean>(true);
+  const [refreshingActivity, setRefreshingActivity] = useState<boolean>(false);
 
   const isPrimaryAdmin = adminUser?.role === 'مدير';
   const isAssistant = adminUser?.role === 'مدير مساعد';
   const isAdmin = isPrimaryAdmin;
 
   useEffect(() => {
-    if (isOpen && adminUser) {
-      fetchData();
+    if (!isOpen || !adminUser) return;
+    fetchData(false);
+
+    // Live presence refresh every 25s exclusively for the Primary Admin
+    if (adminUser.role === 'مدير') {
+      const timer = setInterval(() => {
+        fetchData(true);
+      }, 25_000);
+      return () => clearInterval(timer);
     }
   }, [isOpen, adminUser]);
 
-  const fetchData = async () => {
-    setLoading(true);
-    const { data: profilesData } = await supabase.from("profiles").select("*").order("created_at", { ascending: false });
+  const fetchData = async (silent = false) => {
+    if (!silent) setLoading(true);
+    else setRefreshingActivity(true);
+
+    let profilesData: any[] | null = null;
+    if (adminUser?.role === 'مدير') {
+      try {
+        const res = await staffFetch('/api/auth/heartbeat', { cache: 'no-store' });
+        if (res.ok) {
+          const json = await res.json();
+          if (Array.isArray(json?.profiles)) {
+            profilesData = json.profiles;
+          }
+        }
+      } catch {}
+    }
+
+    if (!profilesData) {
+      const { data } = await supabase.from("profiles").select("*").order("created_at", { ascending: false });
+      profilesData = data;
+    }
     
     // جلب قائمة منسقي الهويات المعتمدين من إعدادات النظام لدعم الصلاحية حتى في حال عدم وجود العمود بقاعدة البيانات
     let verifiedCoords: string[] = [];
@@ -90,9 +119,9 @@ export default function AdminUsersModal({ isOpen, onClose, adminUser, onImperson
     } catch (e) {}
 
     if (profilesData) {
-      const isAssistant = adminUser?.role === 'مدير مساعد';
+      const isAssistantRole = adminUser?.role === 'مدير مساعد';
       const mergedUsers = profilesData
-        .filter(u => !(isAssistant && u.full_name?.startsWith('[محذوف]')))
+        .filter(u => !(isAssistantRole && u.full_name?.startsWith('[محذوف]')))
         .map(u => ({
           ...u,
           can_verify_students: u.can_verify_students !== undefined && u.can_verify_students !== null
@@ -103,10 +132,12 @@ export default function AdminUsersModal({ isOpen, onClose, adminUser, onImperson
     }
 
     // Fetch pending invitations
-    const { data: invData } = await supabase.from("invitations").select("*").eq("status", "pending").order("created_at", { ascending: false });
-    if (invData) setInvitations(invData);
-    
-    setLoading(false);
+    if (!silent) {
+      const { data: invData } = await supabase.from("invitations").select("*").eq("status", "pending").order("created_at", { ascending: false });
+      if (invData) setInvitations(invData);
+      setLoading(false);
+    }
+    setRefreshingActivity(false);
   };
 
   const handleInvite = async () => {
@@ -785,40 +816,144 @@ export default function AdminUsersModal({ isOpen, onClose, adminUser, onImperson
 
         {/* Registered Users */}
         <div>
-          <h3 className="tabular-nums" style={{ margin: "0 0 15px 0", color: "var(--text-muted)", fontSize: "14px", fontWeight: 600 }}>الحسابات المسجلة ({users.length})</h3>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px", marginBottom: "12px" }}>
+            <h3 className="tabular-nums" style={{ margin: 0, color: "var(--text-muted)", fontSize: "14px", fontWeight: 600 }}>
+              الحسابات المسجلة ({users.length})
+            </h3>
+
+            {/* شريط مراقبة نشاط الزملاء — حصري للمدير الأساسي فقط */}
+            {isPrimaryAdmin && (() => {
+              const nowMs = Date.now();
+              const onlineNowCount = users.filter((u) => u.last_seen && (nowMs - new Date(u.last_seen).getTime()) < 5 * 60_000).length;
+              const activeTodayCount = users.filter((u) => u.last_seen && (nowMs - new Date(u.last_seen).getTime()) < 24 * 60 * 60_000).length;
+              return (
+                <div className="tabular-nums" style={{ display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                  <span style={{
+                    fontSize: "11.5px",
+                    fontWeight: 600,
+                    padding: "4px 9px",
+                    borderRadius: "6px",
+                    background: onlineNowCount > 0 ? "rgba(16, 185, 129, 0.14)" : "var(--bg-deep)",
+                    border: `1px solid ${onlineNowCount > 0 ? "rgba(16, 185, 129, 0.4)" : "var(--border)"}`,
+                    color: onlineNowCount > 0 ? "var(--success-ink)" : "var(--text-muted)",
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: "5px",
+                  }}>
+                    <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: onlineNowCount > 0 ? "var(--success-ink)" : "var(--text-muted)" }} />
+                    <span>نشط الآن: {onlineNowCount}</span>
+                  </span>
+
+                  <span style={{
+                    fontSize: "11.5px",
+                    fontWeight: 500,
+                    padding: "4px 9px",
+                    borderRadius: "6px",
+                    background: "var(--bg-deep)",
+                    border: "1px solid var(--border)",
+                    color: "var(--accent-ink)",
+                  }}>
+                    نشط خلال 24 ساعة: {activeTodayCount}
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => setSortByActivity((prev) => !prev)}
+                    style={{
+                      padding: "4px 9px",
+                      borderRadius: "6px",
+                      background: sortByActivity ? "rgba(37, 99, 235, 0.14)" : "var(--surface)",
+                      border: `1px solid ${sortByActivity ? "var(--primary)" : "var(--border-light)"}`,
+                      color: sortByActivity ? "var(--accent-ink)" : "var(--text-secondary)",
+                      fontSize: "11.5px",
+                      fontWeight: 500,
+                      cursor: "pointer",
+                      margin: 0,
+                    }}
+                  >
+                    {sortByActivity ? "مرتب بالأحدث نشاطاً" : "مرتب بتاريخ التسجيل"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => fetchData(true)}
+                    disabled={refreshingActivity}
+                    title="تحديث نشاط الزملاء"
+                    style={{
+                      width: "28px",
+                      height: "28px",
+                      padding: 0,
+                      borderRadius: "6px",
+                      background: "var(--surface)",
+                      border: "1px solid var(--border-light)",
+                      color: "var(--text-secondary)",
+                      display: "inline-flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "pointer",
+                      margin: 0,
+                    }}
+                  >
+                    <RefreshCw size={13} strokeWidth={1.5} className={refreshingActivity ? "spin" : ""} />
+                  </button>
+                </div>
+              );
+            })()}
+          </div>
           
           {loading ? (
             <div style={{ textAlign: "center", color: "var(--text-muted)", padding: "20px" }}>جاري التحميل...</div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
-              {users.map(u => {
+              {(isPrimaryAdmin && sortByActivity
+                ? [...users].sort((a, b) => {
+                    const tA = a.last_seen ? new Date(a.last_seen).getTime() : 0;
+                    const tB = b.last_seen ? new Date(b.last_seen).getTime() : 0;
+                    return tB - tA;
+                  })
+                : users
+              ).map(u => {
                 const isLocked = u.locked_until && new Date(u.locked_until) > new Date();
                 
                 const getLastSeen = (dateStr: string | null) => {
-                  if (!isAdmin || !dateStr) return null;
-                  const diffMins = (new Date().getTime() - new Date(dateStr).getTime()) / 1000 / 60;
+                  if (!isPrimaryAdmin || !dateStr) return null;
+                  const seenDate = new Date(dateStr);
+                  if (isNaN(seenDate.getTime())) return null;
+                  const diffMins = (Date.now() - seenDate.getTime()) / 1000 / 60;
+                  const timeClock = seenDate.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+
                   if (diffMins < 5) return (
-                    <span style={{ fontSize: "11px", color: "var(--success-ink)", display: "inline-flex", alignItems: "center", gap: "5px" }}>
-                      <span style={{ width: "6px", height: "6px", borderRadius: "6px", background: "var(--success-ink)" }} />
+                    <span style={{ fontSize: "11.5px", color: "var(--success-ink)", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: "5px", background: "rgba(16, 185, 129, 0.12)", border: "1px solid rgba(16, 185, 129, 0.3)", padding: "1px 7px", borderRadius: "6px" }}>
+                      <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: "var(--success-ink)" }} />
                       <span>نشط الآن</span>
                     </span>
                   );
                   if (diffMins < 60) return (
-                    <span className="tabular-nums" style={{ fontSize: "11px", color: "var(--warning-ink)", display: "inline-flex", alignItems: "center", gap: "5px" }}>
-                      <span style={{ width: "6px", height: "6px", borderRadius: "6px", background: "var(--warning-ink)" }} />
-                      <span>نشط منذ {Math.floor(diffMins)} دقيقة</span>
+                    <span className="tabular-nums" style={{ fontSize: "11.5px", color: "var(--warning-ink)", fontWeight: 500, display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                      <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: "var(--warning-ink)" }} />
+                      <span>نشط منذ {Math.max(1, Math.floor(diffMins))} دقيقة ({timeClock})</span>
                     </span>
                   );
                   if (diffMins < 24 * 60) return (
-                    <span className="tabular-nums" style={{ fontSize: "11px", color: "var(--text-muted)", display: "inline-flex", alignItems: "center", gap: "5px" }}>
-                      <span style={{ width: "6px", height: "6px", borderRadius: "6px", background: "var(--text-muted)" }} />
-                      <span>نشط منذ {Math.floor(diffMins / 60)} ساعة</span>
+                    <span className="tabular-nums" style={{ fontSize: "11.5px", color: "var(--accent-ink)", display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                      <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: "var(--accent-ink)" }} />
+                      <span>نشط منذ {Math.floor(diffMins / 60)} ساعة ({timeClock})</span>
                     </span>
                   );
+                  if (diffMins < 7 * 24 * 60) {
+                    const days = Math.floor(diffMins / (24 * 60));
+                    const dayLabel = days === 1 ? "أمس" : days === 2 ? "منذ يومين" : `منذ ${days} أيام`;
+                    return (
+                      <span className="tabular-nums" style={{ fontSize: "11px", color: "var(--text-secondary)", display: "inline-flex", alignItems: "center", gap: "5px" }}>
+                        <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: "var(--text-muted)" }} />
+                        <span>آخر نشاط: {dayLabel} ({seenDate.toLocaleDateString('ar-EG')} • {timeClock})</span>
+                      </span>
+                    );
+                  }
                   return (
                     <span className="tabular-nums" style={{ fontSize: "11px", color: "var(--text-dim)", display: "inline-flex", alignItems: "center", gap: "5px" }}>
-                      <span style={{ width: "6px", height: "6px", borderRadius: "6px", background: "var(--text-dim)" }} />
-                      <span>آخر ظهور: {new Date(dateStr).toLocaleDateString('ar-EG')}</span>
+                      <span style={{ width: "6px", height: "6px", borderRadius: "50%", background: "var(--text-dim)" }} />
+                      <span>آخر ظهور: {seenDate.toLocaleDateString('ar-EG')}</span>
                     </span>
                   );
                 };

@@ -96,6 +96,14 @@ export default function Home() {
 
   useEffect(() => {
     if (typeof window !== 'undefined') {
+      (window as any).__fania_impersonating = Boolean(
+        originalAdminUser && user && user.id !== originalAdminUser.id
+      );
+    }
+  }, [originalAdminUser, user]);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
       const urlParams = new URLSearchParams(window.location.search);
       const isFacultyMode = urlParams.get('faculty') === '1' || urlParams.get('mode') === 'faculty';
       const isFaculty = Boolean(localStorage.getItem('cached_profile'));
