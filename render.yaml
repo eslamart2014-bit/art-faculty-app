@@ -1,0 +1,26 @@
+services:
+  - type: web
+    name: art-faculty-app
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build
+    startCommand: npm run start
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        value: https://lquoztuhmjcusoecbbkv.supabase.co
+      - key: NEXT_PUBLIC_SUPABASE_ANON_KEY
+        value: sb_publishable_e4682klA7AgXGKFEWonGPw_vvoWNSKs
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: INTERNAL_API_SECRET
+        sync: false
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_MEDIA_CHAT_ID
+        value: "7822224849"
+      - key: LEGACY_TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: NEXT_PUBLIC_APP_URL
+        value: https://art-faculty-app.onrender.com
