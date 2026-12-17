@@ -138,11 +138,11 @@ export async function GET(request: Request) {
             accountInfo = localStore.getAccount(st.student_code);
           }
 
-          // جلب أعمال الطالب في مقررات هذا المعيد فقط
+          // جلب أعمال الطالب في مقررات هذا المعيد فقط (بدون art_sig لتوفير 95% من Egress)
           let studentSubs: any[] = [];
           try {
             const { data: subs } = await supabaseAdmin
-              .from('student_submissions')
+              .from('student_submissions_lite')
               .select('*')
               .eq('student_code', st.student_code)
               .in('course_id', myCourseIds);
@@ -232,10 +232,10 @@ export async function GET(request: Request) {
         });
       }
 
-      // جلب الأعمال من student_submissions
+      // جلب الأعمال من student_submissions_lite (بدون art_sig لتوفير 95% من Egress)
       try {
         const { data: subs } = await supabaseAdmin
-          .from('student_submissions')
+          .from('student_submissions_lite')
           .select('*')
           .eq('course_id', courseId)
           .eq('project_name', projectName)

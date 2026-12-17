@@ -145,7 +145,7 @@ export async function GET(request: Request) {
         .select('id, course_id, project_name, score, photo_url, created_at')
         .eq('student_id', student.id),
       supabaseAdmin
-        .from('student_submissions')
+        .from('student_submissions_lite')
         .select('*')
         .or(`student_code.eq.${student.student_code},student_code.eq.${cleanCode}`),
       supabaseAdmin
