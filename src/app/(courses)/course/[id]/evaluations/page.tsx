@@ -291,6 +291,185 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
   const [activeScannedStudent, setActiveScannedStudent] = useState<any>(null);
   const [savingBatch, setSavingBatch] = useState(false);
   const [taggingStudent, setTaggingStudent] = useState<any | null>(null);
+  const [studentProjectGrades, setStudentProjectGrades] = useState<Record<string, string>>({});
+  const [initialStudentProjectGrades, setInitialStudentProjectGrades] = useState<Record<string, string>>({});
+  const [loadingStudentGrades, setLoadingStudentGrades] = useState(false);
+  const [savingStudentGrades, setSavingStudentGrades] = useState(false);
+  const [studentGradesError, setStudentGradesError] = useState<string | null>(null);
+  const [, setStudentTagRefreshTick] = useState(0);
+
+  const normalizeModalDigits = (val: string) =>
+    val
+      .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+      .replace(/[٫،]/g, ".");
+
+  useEffect(() => {
+    if (!taggingStudent || !course?.id) {
+      setStudentProjectGrades({});
+      setInitialStudentProjectGrades({});
+      setStudentGradesError(null);
+      setLoadingStudentGrades(false);
+      return;
+    }
+
+    let cancelled = false;
+    const loadStudentAllProjectGrades = async () => {
+      setLoadingStudentGrades(true);
+      setStudentGradesError(null);
+      try {
+        const { data: evalRows } = await supabase
+          .from("evaluations")
+          .select("project_name, score")
+          .eq("course_id", course.id)
+          .eq("student_id", taggingStudent.id);
+
+        if (cancelled) return;
+
+        const dbScoreMap = new Map<string, number>();
+        (evalRows || []).forEach((row: any) => {
+          const pKey = String(row.project_name || "").trim();
+          if (pKey && row.score !== null && row.score !== undefined && !Number.isNaN(Number(row.score))) {
+            dbScoreMap.set(pKey, Number(row.score));
+          }
+        });
+
+        const scannedEntry = scannedStudents.find((item) => item.student?.id === taggingStudent.id);
+        const activeProjects = (projects || []).filter((p: any) => !p?.is_archived);
+        const nextGrades: Record<string, string> = {};
+
+        for (const proj of activeProjects) {
+          const pName = String(proj.name || "").trim();
+          if (
+            selectedProject &&
+            pName === String(selectedProject.name || "").trim() &&
+            scannedEntry &&
+            scannedEntry.score !== null &&
+            scannedEntry.score !== undefined
+          ) {
+            nextGrades[proj.name] = String(scannedEntry.score);
+          } else if (dbScoreMap.has(pName)) {
+            nextGrades[proj.name] = String(dbScoreMap.get(pName));
+          } else {
+            nextGrades[proj.name] = "";
+          }
+        }
+
+        setStudentProjectGrades(nextGrades);
+        setInitialStudentProjectGrades(nextGrades);
+      } catch (err) {
+        if (!cancelled) {
+          console.error("Error loading student project grades:", err);
+          setStudentGradesError("تعذر تحميل درجات المشاريع للطالب");
+        }
+      } finally {
+        if (!cancelled) setLoadingStudentGrades(false);
+      }
+    };
+
+    loadStudentAllProjectGrades();
+    return () => {
+      cancelled = true;
+    };
+  }, [taggingStudent, course?.id, projects, selectedProject]);
+
+  const handleSaveStudentProjectGrades = async () => {
+    if (!taggingStudent || !course?.id || savingStudentGrades) return;
+
+    const activeProjects = (projects || []).filter((p: any) => !p?.is_archived);
+    const changedItems: { proj: Project; score: number }[] = [];
+
+    for (const proj of activeProjects) {
+      const currentRaw = normalizeModalDigits(String(studentProjectGrades[proj.name] ?? "").trim());
+      const initialRaw = normalizeModalDigits(String(initialStudentProjectGrades[proj.name] ?? "").trim());
+
+      if (currentRaw === initialRaw) continue;
+
+      if (currentRaw === "") {
+        setStudentGradesError(`لا يمكن ترك درجة مشروع "${proj.name}" فارغة بعد تقييمه (أدخل رقماً من 0 إلى ${proj.max_score})`);
+        return;
+      }
+
+      const num = Number(currentRaw);
+      const maxVal = Number(proj.max_score || 0);
+      if (!Number.isFinite(num) || num < 0) {
+        setStudentGradesError(`الدرجة المدخلة لمشروع "${proj.name}" غير صالحة`);
+        return;
+      }
+      if (maxVal > 0 && num > maxVal) {
+        setStudentGradesError(`الدرجة (${num}) في مشروع "${proj.name}" تتجاوز الدرجة العظمى (${maxVal})`);
+        return;
+      }
+
+      changedItems.push({ proj, score: num });
+    }
+
+    if (changedItems.length === 0) {
+      setTaggingStudent(null);
+      return;
+    }
+
+    setSavingStudentGrades(true);
+    setStudentGradesError(null);
+    try {
+      for (const { proj, score } of changedItems) {
+        const res = await staffFetch('/api/courses/evaluate', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            course_id: course.id,
+            project_name: proj.name,
+            items: [
+              {
+                student_id: taggingStudent.id,
+                student_code: taggingStudent.student_code,
+                score,
+              },
+            ],
+            mark_attendance: false,
+          }),
+        });
+
+        const resData = await res.json().catch(() => ({}));
+        if (!res.ok || !resData.success) {
+          throw new Error(resData.error || resData.message || `تعذر حفظ درجة مشروع "${proj.name}" (${res.status})`);
+        }
+
+        // إشعار الطالب بالدرجة في الخلفية
+        try {
+          staffFetch('/api/push/notify-evaluation', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              student_id: taggingStudent.id,
+              course_id: course.id,
+              project_name: proj.name,
+              score,
+            }),
+          }).catch(() => {});
+        } catch (_) {}
+
+        // إذا تم تعديل درجة المشروع المفتوح حالياً، نحدّثها أيضاً في قائمة الماسح لمنع أي تضارب
+        if (selectedProject && String(proj.name).trim() === String(selectedProject.name).trim()) {
+          setScannedStudents((prev) =>
+            prev.map((item) =>
+              item.student?.id === taggingStudent.id ? { ...item, score } : item
+            )
+          );
+        }
+      }
+
+      vibrateSuccess();
+      fetchStats(course);
+      alert(`✅ تم حفظ درجات "${taggingStudent.full_name}" في ${changedItems.length} ${changedItems.length === 1 ? "مشروع" : "مشاريع"} بنجاح!`);
+      setTaggingStudent(null);
+    } catch (err: any) {
+      console.error(err);
+      vibrateError();
+      setStudentGradesError(err?.message || "حدث خطأ أثناء حفظ الدرجات");
+    } finally {
+      setSavingStudentGrades(false);
+    }
+  };
 
   // Manual specific states
   const [targetStudent, setTargetStudent] = useState<any>(null);
@@ -2393,14 +2572,22 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
         )}
       </div>
 
-      {/* QUICK STUDENT TAGGING MODAL */}
+      {/* QUICK STUDENT TAGGING & MULTI-PROJECT GRADES MODAL */}
       {taggingStudent && (
-        <div style={{ position: "fixed", inset: 0, background: "rgba(0, 0, 0, 0.72)", zIndex: 2000, display: "flex", justifyContent: "center", alignItems: "center", padding: "16px" }} onClick={() => setTaggingStudent(null)}>
-          <div style={{ background: "var(--surface)", width: "100%", maxWidth: "340px", borderRadius: "16px", padding: "20px", textAlign: "center", border: "1px solid var(--border-light)", direction: "rtl", boxSizing: "border-box" }} onClick={e => e.stopPropagation()}>
+        <div
+          style={{ position: "fixed", inset: 0, background: "rgba(0, 0, 0, 0.72)", zIndex: 2000, display: "flex", justifyContent: "center", alignItems: "center", padding: "16px" }}
+          onClick={() => { if (!savingStudentGrades) setTaggingStudent(null); }}
+        >
+          <div
+            style={{ background: "var(--surface)", width: "100%", maxWidth: "430px", maxHeight: "90vh", display: "flex", flexDirection: "column", borderRadius: "16px", padding: "18px", textAlign: "center", border: "1px solid var(--border-light)", direction: "rtl", boxSizing: "border-box" }}
+            onClick={(e) => e.stopPropagation()}
+          >
             <h3 style={{ color: "var(--text)", margin: "0 0 4px 0", fontSize: "16px", fontWeight: 600 }}>{taggingStudent.full_name}</h3>
-            <p className="tabular-nums" style={{ fontSize: "13px", color: "var(--text-secondary)", margin: "0 0 14px 0" }}>كود: {taggingStudent.student_code}</p>
+            <p className="tabular-nums" style={{ fontSize: "12px", color: "var(--text-secondary)", margin: "0 0 12px 0" }}>
+              كود: {taggingStudent.student_code}{taggingStudent.section ? ` • سكشن: ${taggingStudent.section}` : ""}
+            </p>
 
-            <div style={{ fontSize: "12px", color: "var(--text-secondary)", marginBottom: "10px", fontWeight: 500, display: "inline-flex", alignItems: "center", gap: "5px" }}>
+            <div style={{ fontSize: "12px", color: "var(--text-secondary)", marginBottom: "8px", fontWeight: 500, display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px" }}>
               <Tag size={13} strokeWidth={1.5} color="var(--accent-ink)" />
               <span>تصنيف الطالب (مرئي لك فقط)</span>
             </div>
@@ -2409,9 +2596,9 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
                 type="button"
                 onClick={async () => {
                   await setStudentTag(taggingStudent, 'distinguished', course?.teacher_id);
-                  setTaggingStudent(null);
+                  setStudentTagRefreshTick((t) => t + 1);
                 }}
-                style={{ background: getStudentTag(taggingStudent, course?.teacher_id) === 'distinguished' ? "rgba(245, 158, 11, 0.25)" : "var(--bg-deep)", color: "var(--warning-ink)", border: "1px solid rgba(245, 158, 11, 0.4)", padding: "10px 6px", borderRadius: "8px", fontSize: "12px", fontWeight: 500, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}
+                style={{ background: getStudentTag(taggingStudent, course?.teacher_id) === 'distinguished' ? "rgba(245, 158, 11, 0.25)" : "var(--bg-deep)", color: "var(--warning-ink)", border: "1px solid rgba(245, 158, 11, 0.4)", padding: "9px 6px", borderRadius: "8px", fontSize: "12px", fontWeight: 500, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}
               >
                 <Star size={13} strokeWidth={1.5} />
                 <span>طالب متميز</span>
@@ -2420,9 +2607,9 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
                 type="button"
                 onClick={async () => {
                   await setStudentTag(taggingStudent, 'uncommitted', course?.teacher_id);
-                  setTaggingStudent(null);
+                  setStudentTagRefreshTick((t) => t + 1);
                 }}
-                style={{ background: getStudentTag(taggingStudent, course?.teacher_id) === 'uncommitted' ? "rgba(239, 68, 68, 0.22)" : "var(--bg-deep)", color: "var(--error-ink)", border: "1px solid rgba(239, 68, 68, 0.4)", padding: "10px 6px", borderRadius: "8px", fontSize: "12px", fontWeight: 500, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}
+                style={{ background: getStudentTag(taggingStudent, course?.teacher_id) === 'uncommitted' ? "rgba(239, 68, 68, 0.22)" : "var(--bg-deep)", color: "var(--error-ink)", border: "1px solid rgba(239, 68, 68, 0.4)", padding: "9px 6px", borderRadius: "8px", fontSize: "12px", fontWeight: 500, cursor: "pointer", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "5px", margin: 0 }}
               >
                 <AlertTriangle size={13} strokeWidth={1.5} />
                 <span>غير ملتزم</span>
@@ -2433,21 +2620,161 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
                 type="button"
                 onClick={async () => {
                   await setStudentTag(taggingStudent, null, course?.teacher_id);
-                  setTaggingStudent(null);
+                  setStudentTagRefreshTick((t) => t + 1);
                 }}
-                style={{ background: "transparent", color: "var(--text-secondary)", border: "1px dashed var(--border-light)", padding: "8px", borderRadius: "8px", fontSize: "11px", width: "100%", cursor: "pointer", marginBottom: "10px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px" }}
+                style={{ background: "transparent", color: "var(--text-secondary)", border: "1px dashed var(--border-light)", padding: "6px 8px", borderRadius: "8px", fontSize: "11px", width: "100%", cursor: "pointer", marginBottom: "10px", display: "inline-flex", alignItems: "center", justifyContent: "center", gap: "4px" }}
               >
                 <X size={12} strokeWidth={1.5} />
                 <span>إزالة علامة التصنيف</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setTaggingStudent(null)}
-              style={{ background: "var(--surface-hover)", color: "var(--text-secondary)", border: "1px solid var(--border-light)", padding: "10px", borderRadius: "8px", width: "100%", cursor: "pointer", fontSize: "13px", fontWeight: 500, margin: 0 }}
-            >
-              إغلاق
-            </button>
+
+            {/* جدول درجات مشاريع المقرر للطالب */}
+            <div style={{ marginTop: "6px", marginBottom: "12px", textAlign: "right", border: "1px solid var(--border)", borderRadius: "10px", overflow: "hidden", background: "var(--bg-deep)", display: "flex", flexDirection: "column", minHeight: 0 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 110px", padding: "8px 10px", background: "var(--surface-hover)", borderBottom: "1px solid var(--border)", fontSize: "12px", fontWeight: 600, color: "var(--text-secondary)" }}>
+                <span>اسم المشروع</span>
+                <span style={{ textAlign: "center" }}>الدرجة</span>
+              </div>
+
+              <div style={{ overflowY: "auto", maxHeight: "240px" }}>
+                {loadingStudentGrades ? (
+                  <div style={{ padding: "18px 10px", textAlign: "center", fontSize: "12px", color: "var(--text-muted)" }}>
+                    جاري تحميل درجات المشاريع...
+                  </div>
+                ) : (projects || []).filter((p: any) => !p?.is_archived).length === 0 ? (
+                  <div style={{ padding: "16px 10px", textAlign: "center", fontSize: "12px", color: "var(--text-muted)" }}>
+                    لا توجد مشاريع مضافة لهذا المقرر
+                  </div>
+                ) : (
+                  (projects || [])
+                    .filter((p: any) => !p?.is_archived)
+                    .map((proj) => {
+                      const val = studentProjectGrades[proj.name] ?? "";
+                      const initVal = initialStudentProjectGrades[proj.name] ?? "";
+                      const isModified =
+                        normalizeModalDigits(val.trim()) !== normalizeModalDigits(initVal.trim());
+                      const isCurrentProj =
+                        selectedProject &&
+                        String(proj.name).trim() === String(selectedProject.name).trim();
+                      const isUnevaluated = val.trim() === "";
+
+                      return (
+                        <div
+                          key={proj.id || proj.name}
+                          style={{
+                            display: "grid",
+                            gridTemplateColumns: "1fr 110px",
+                            alignItems: "center",
+                            gap: "8px",
+                            padding: "7px 10px",
+                            borderBottom: "1px solid var(--border)",
+                            background: isCurrentProj ? "rgba(59, 130, 246, 0.08)" : "transparent",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--text)", display: "flex", alignItems: "center", gap: "5px", flexWrap: "wrap" }}>
+                              <span style={{ wordBreak: "break-word" }}>{proj.name}</span>
+                              {isCurrentProj && (
+                                <span style={{ fontSize: "9px", padding: "1px 5px", borderRadius: "4px", background: "rgba(59, 130, 246, 0.18)", color: "var(--accent-ink)", border: "1px solid rgba(59, 130, 246, 0.35)", fontWeight: 600 }}>
+                                  الحالي
+                                </span>
+                              )}
+                            </div>
+                            <div className="tabular-nums" style={{ fontSize: "10px", color: "var(--text-muted)", marginTop: "1px" }}>
+                              العظمى: {proj.max_score}
+                            </div>
+                          </div>
+
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            value={val}
+                            placeholder="غير مقيّم"
+                            disabled={savingStudentGrades}
+                            onChange={(e) => {
+                              setStudentGradesError(null);
+                              setStudentProjectGrades((prev) => ({
+                                ...prev,
+                                [proj.name]: e.target.value,
+                              }));
+                            }}
+                            style={{
+                              width: "100%",
+                              margin: 0,
+                              padding: "6px 6px",
+                              borderRadius: "7px",
+                              textAlign: "center",
+                              fontSize: isUnevaluated ? "11px" : "13px",
+                              fontWeight: isUnevaluated ? 500 : 700,
+                              background: isModified
+                                ? "rgba(16, 185, 129, 0.12)"
+                                : "var(--surface)",
+                              color: "var(--text)",
+                              border: isModified
+                                ? "1px solid var(--success)"
+                                : "1px solid var(--border-light)",
+                              boxSizing: "border-box",
+                            }}
+                          />
+                        </div>
+                      );
+                    })
+                )}
+              </div>
+            </div>
+
+            {studentGradesError && (
+              <div style={{ background: "rgba(239, 68, 68, 0.12)", color: "var(--error-ink)", border: "1px solid rgba(239, 68, 68, 0.35)", borderRadius: "8px", padding: "7px 10px", fontSize: "11px", marginBottom: "10px", textAlign: "right" }}>
+                {studentGradesError}
+              </div>
+            )}
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px" }}>
+              <button
+                type="button"
+                disabled={savingStudentGrades || loadingStudentGrades}
+                onClick={handleSaveStudentProjectGrades}
+                style={{
+                  background: "var(--success)",
+                  color: "#ffffff",
+                  border: "none",
+                  padding: "10px",
+                  borderRadius: "8px",
+                  width: "100%",
+                  cursor: savingStudentGrades || loadingStudentGrades ? "not-allowed" : "pointer",
+                  opacity: savingStudentGrades || loadingStudentGrades ? 0.7 : 1,
+                  fontSize: "13px",
+                  fontWeight: 600,
+                  margin: 0,
+                  display: "inline-flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: "6px",
+                }}
+              >
+                <Save size={14} strokeWidth={1.75} />
+                <span>{savingStudentGrades ? "جاري الحفظ..." : "حفظ"}</span>
+              </button>
+              <button
+                type="button"
+                disabled={savingStudentGrades}
+                onClick={() => setTaggingStudent(null)}
+                style={{
+                  background: "var(--surface-hover)",
+                  color: "var(--text-secondary)",
+                  border: "1px solid var(--border-light)",
+                  padding: "10px",
+                  borderRadius: "8px",
+                  width: "100%",
+                  cursor: savingStudentGrades ? "not-allowed" : "pointer",
+                  fontSize: "13px",
+                  fontWeight: 500,
+                  margin: 0,
+                }}
+              >
+                إغلاق النافذة
+              </button>
+            </div>
           </div>
         </div>
       )}
