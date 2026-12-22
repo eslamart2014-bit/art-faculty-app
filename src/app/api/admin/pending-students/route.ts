@@ -57,10 +57,12 @@ function findDeepMatchInSystem(pendingStudent: any, allSystemStudents: any[]) {
     (s) => s.id !== pendingStudent.id && !isPendingStudentCode(s.student_code)
   );
 
-  // 1. Exact canonical match across ALL students
-  const exact = candidates.find(
-    (s) => canonicalizeArabicName(s.full_name || "").canonicalFull === pCanon
-  );
+  // 1. Exact canonical match OR space-insensitive match (e.g. "ا سراء" vs "اسراء") across ALL students
+  const pCompact = pCanon.replace(/\s+/g, "");
+  const exact = candidates.find((s) => {
+    const c = canonicalizeArabicName(s.full_name || "").canonicalFull;
+    return c === pCanon || (pCompact.length >= 8 && c.replace(/\s+/g, "") === pCompact);
+  });
   if (exact) return { student: exact, reason: "تطابق تام بالاسم" };
 
   // 2. 3-token prefix lineage match

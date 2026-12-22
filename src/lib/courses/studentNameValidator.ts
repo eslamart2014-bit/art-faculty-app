@@ -108,10 +108,14 @@ function normalizeForCheck(str: string): string {
 
 export function cleanExcelStudentName(raw: string): string {
   return String(raw || "")
+    // إزالة علامات التنصيص والنقاط والفواصل الزائدة في بداية أو وسط أو نهاية الخلية مثل " ا سراء
+    .replace(/["'«»“”`´،,.;؛•·\-_]+/g, " ")
     // إزالة ملاحظات الحالة بين أقواس في نهاية الاسم مثل (باقي) أو (محول) أو (تخلفات) أو (دمج)
     .replace(/\s*\([^)]{1,25}\)\s*/g, " ")
     .replace(/\s+/g, " ")
-    .trim();
+    .trim()
+    // دمج حرف الألف المنفصل بالخطأ قبل الكلمة مثل "ا سراء" -> "اسراء" أو "أ حمد" -> "أحمد"
+    .replace(/(^|\s)([اأإآ])\s+([\u0600-\u06FF]{2,})/g, "$1$2$3");
 }
 
 export function isValidStudentHumanName(raw: string): boolean {

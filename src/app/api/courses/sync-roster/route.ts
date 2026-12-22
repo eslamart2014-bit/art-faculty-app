@@ -41,6 +41,36 @@ function normalizeArabicSimple(str: string = ""): string {
     .toLowerCase();
 }
 
+function toCompactArabic(canonicalFull: string): string {
+  return String(canonicalFull || "").replace(/\s+/g, "");
+}
+
+function boundedLevenshtein(a: string, b: string, maxDist: number): number {
+  if (a === b) return 0;
+  const lenA = a.length;
+  const lenB = b.length;
+  if (Math.abs(lenA - lenB) > maxDist) return maxDist + 1;
+  let prev = new Array<number>(lenB + 1);
+  let curr = new Array<number>(lenB + 1);
+  for (let j = 0; j <= lenB; j++) prev[j] = j;
+  for (let i = 1; i <= lenA; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= lenB; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      const val = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      curr[j] = val;
+      if (val < rowMin) rowMin = val;
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[lenB];
+}
+
 function normalizeSectionValue(raw?: string | null): string {
   const s = String(raw ?? "").trim();
   if (!s) return "";
@@ -161,8 +191,12 @@ function matchIncomingRows(
   const byCode = new Map<string, StudentRow>();
   const byCanonicalAll = new Map<string, StudentRow[]>();
   const byCanonicalInYear = new Map<string, StudentRow[]>();
+  const byCompactAll = new Map<string, StudentRow[]>();
+  const byCompactInYear = new Map<string, StudentRow[]>();
   const byPrefix3InYear = new Map<string, StudentRow[]>();
   const byPrefix3All = new Map<string, StudentRow[]>();
+  const compactListInYear: { student: StudentRow; compact: string }[] = [];
+  const compactListAll: { student: StudentRow; compact: string }[] = [];
 
   for (const st of allStudents) {
     const codeNorm = formatStudentCode(st.student_code);
@@ -171,10 +205,18 @@ function matchIncomingRows(
 
     const { canonicalFull: canonical, tokens } = canonicalizeArabicName(st.full_name || "");
     if (!canonical) continue;
+    const compact = toCompactArabic(canonical);
 
     const listAll = byCanonicalAll.get(canonical) || [];
     listAll.push(st);
     byCanonicalAll.set(canonical, listAll);
+
+    if (compact) {
+      const cAll = byCompactAll.get(compact) || [];
+      cAll.push(st);
+      byCompactAll.set(compact, cAll);
+      compactListAll.push({ student: st, compact });
+    }
 
     if (tokens.length >= 3) {
       const prefix3 = tokens.slice(0, 3).join(" ");
@@ -188,6 +230,13 @@ function matchIncomingRows(
       const listYear = byCanonicalInYear.get(canonical) || [];
       listYear.push(st);
       byCanonicalInYear.set(canonical, listYear);
+
+      if (compact) {
+        const cYear = byCompactInYear.get(compact) || [];
+        cYear.push(st);
+        byCompactInYear.set(compact, cYear);
+        compactListInYear.push({ student: st, compact });
+      }
 
       if (tokens.length >= 3) {
         const prefix3 = tokens.slice(0, 3).join(" ");
@@ -266,7 +315,29 @@ function matchIncomingRows(
           }
         }
 
-        // 3. Unique 3-token lineage match (prefer same academic year, then fallback to other academic years for makeup students)
+        // 3. Exact space-insensitive canonical match (catches "ا سراء" vs "اسراء", "عبد الرحمن" vs "عبدالرحمن", broken spaces)
+        if (!found) {
+          const compact = toCompactArabic(canonical);
+          if (compact) {
+            const cYear = (byCompactInYear.get(compact) || []).filter(
+              (s) => !usedStudentIds.has(s.id)
+            );
+            if (cYear.length > 0) {
+              found = cYear.find((s) => naturalIdSet.has(s.id)) || cYear[0];
+              matchType = "exact_name";
+            } else {
+              const cAll = (byCompactAll.get(compact) || []).filter(
+                (s) => !usedStudentIds.has(s.id)
+              );
+              if (cAll.length > 0) {
+                found = cAll.find((s) => naturalIdSet.has(s.id)) || cAll[0];
+                matchType = "exact_name";
+              }
+            }
+          }
+        }
+
+        // 4. Unique 3-token lineage match (prefer same academic year, then fallback to other academic years for makeup students)
         if (!found && tokens.length >= 3) {
           const prefix3 = tokens.slice(0, 3).join(" ");
           const pMatchesYear = (byPrefix3InYear.get(prefix3) || []).filter(
@@ -282,6 +353,42 @@ function matchIncomingRows(
             if (pMatchesAll.length === 1) {
               found = pMatchesAll[0];
               matchType = "lineage_name";
+            }
+          }
+        }
+
+        // 5. Smart unique fuzzy match (Levenshtein <= 2 on space-insensitive name for 1-2 char typos)
+        if (!found) {
+          const compact = toCompactArabic(canonical);
+          if (compact.length >= 10) {
+            const findBestFuzzy = (pool: { student: StudentRow; compact: string }[]) => {
+              let best: StudentRow | null = null;
+              let bestDist = 3;
+              let tie = false;
+              for (const item of pool) {
+                if (usedStudentIds.has(item.student.id)) continue;
+                const d = boundedLevenshtein(compact, item.compact, 2);
+                if (d < bestDist) {
+                  bestDist = d;
+                  best = item.student;
+                  tie = false;
+                } else if (d === bestDist && d <= 2) {
+                  tie = true;
+                }
+              }
+              return !tie && bestDist <= 2 ? best : null;
+            };
+
+            const fuzzyYear = findBestFuzzy(compactListInYear);
+            if (fuzzyYear) {
+              found = fuzzyYear;
+              matchType = "lineage_name";
+            } else {
+              const fuzzyAll = findBestFuzzy(compactListAll);
+              if (fuzzyAll) {
+                found = fuzzyAll;
+                matchType = "lineage_name";
+              }
             }
           }
         }
