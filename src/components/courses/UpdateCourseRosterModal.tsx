@@ -35,9 +35,11 @@ interface RosterPreviewSummary {
   excelRowsCount: number;
   matchedInCourseCount: number;
   matchedFromOutsideCount: number;
+  makeupFromOtherYearsCount: number;
   toCreateCount: number;
   toExcludeCount: number;
   finalTotalCount: number;
+  makeupFromOtherYearsSample: string[];
   toCreateSample: string[];
   toExcludeSample: string[];
 }
@@ -331,8 +333,9 @@ export default function UpdateCourseRosterModal({
       setLastSync(data.course?.custom_week_names?.__roster_sync__ || null);
       setSuccessMsg(
         `✅ تم ربط قائمة طلاب المقرر بنجاح! الإجمالي الحالي: ${summary.finalCount ?? extractedRows.length} طالب` +
-          (summary.createdCount ? ` (تم إنشاء ${summary.createdCount} طالب جديد لهذا المقرر فقط)` : "") +
-          (summary.excludedCount ? ` • تم استبعاد ${summary.excludedCount} من هذا المقرر فقط` : "")
+          (summary.makeupCount ? ` • ${summary.makeupCount} طالب تخلفات (من فرق أخرى)` : "") +
+          (summary.createdCount ? ` • ${summary.createdCount} طالب جديد لهذا المقرر فقط` : "") +
+          (summary.excludedCount ? ` • استبعاد ${summary.excludedCount} من هذا المقرر فقط` : "")
       );
       setWorkbook(null);
       setSelectedFile(null);
@@ -789,21 +792,30 @@ export default function UpdateCourseRosterModal({
                   </div>
                   <div className="tabular-nums" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "6px" }}>
                     <div style={{ color: "var(--success-ink)" }}>
-                      مطابقون من النظام: <strong>{preview.matchedInCourseCount + preview.matchedFromOutsideCount}</strong>
+                      مطابقون من الفرقة: <strong>{preview.matchedInCourseCount + Math.max(0, preview.matchedFromOutsideCount - (preview.makeupFromOtherYearsCount || 0))}</strong>
+                    </div>
+                    <div style={{ color: "#fda4af" }}>
+                      تخلفات (من فرق أخرى): <strong>{preview.makeupFromOtherYearsCount || 0}</strong>
                     </div>
                     <div style={{ color: "var(--accent-ink)" }}>
-                      جدد سيُنشؤون للمقرر: <strong>{preview.toCreateCount}</strong>
+                      جدد غير مسجلين: <strong>{preview.toCreateCount}</strong>
                     </div>
                     <div style={{ color: "var(--warning-ink)" }}>
                       مستبعدون من المقرر: <strong>{preview.toExcludeCount}</strong>
                     </div>
-                    <div style={{ color: "var(--text)" }}>
-                      الإجمالي بعد الربط: <strong>{preview.finalTotalCount}</strong>
-                    </div>
                   </div>
+                  <div className="tabular-nums" style={{ color: "var(--text)", borderTop: "1px solid var(--border)", paddingTop: "6px", marginTop: "2px" }}>
+                    الإجمالي النهائي بعد الربط: <strong>{preview.finalTotalCount} طالب</strong>
+                  </div>
+                  {preview.makeupFromOtherYearsSample && preview.makeupFromOtherYearsSample.length > 0 && (
+                    <div style={{ fontSize: "11px", color: "#fda4af", borderTop: "1px solid var(--border)", paddingTop: "6px" }}>
+                      سيُضافون في سكشن «تخلفات»: {preview.makeupFromOtherYearsSample.slice(0, 4).join("، ")}
+                      {preview.makeupFromOtherYearsCount > 4 ? ` (+${preview.makeupFromOtherYearsCount - 4} آخرين)` : ""}
+                    </div>
+                  )}
                   {preview.toCreateSample.length > 0 && (
-                    <div style={{ fontSize: "11px", color: "var(--text-muted)", borderTop: "1px solid var(--border)", paddingTop: "6px", marginTop: "2px" }}>
-                      نماذج أسماء جديدة ستُضاف لهذا المقرر فقط: {preview.toCreateSample.slice(0, 4).join("، ")}
+                    <div style={{ fontSize: "11px", color: "var(--text-muted)", borderTop: "1px solid var(--border)", paddingTop: "6px" }}>
+                      أسماء غير موجودة بالنظام ستُنشأ لهذا المقرر فقط: {preview.toCreateSample.slice(0, 4).join("، ")}
                       {preview.toCreateCount > 4 ? ` (+${preview.toCreateCount - 4} آخرين)` : ""}
                     </div>
                   )}

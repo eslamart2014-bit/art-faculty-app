@@ -130,6 +130,7 @@ function matchIncomingRows(
   const byCanonicalAll = new Map<string, StudentRow[]>();
   const byCanonicalInYear = new Map<string, StudentRow[]>();
   const byPrefix3InYear = new Map<string, StudentRow[]>();
+  const byPrefix3All = new Map<string, StudentRow[]>();
 
   for (const st of allStudents) {
     const codeNorm = formatStudentCode(st.student_code);
@@ -142,6 +143,13 @@ function matchIncomingRows(
     const listAll = byCanonicalAll.get(canonical) || [];
     listAll.push(st);
     byCanonicalAll.set(canonical, listAll);
+
+    if (tokens.length >= 3) {
+      const prefix3 = tokens.slice(0, 3).join(" ");
+      const pAll = byPrefix3All.get(prefix3) || [];
+      pAll.push(st);
+      byPrefix3All.set(prefix3, pAll);
+    }
 
     const inYear = yearVariants.has(normalizeArabicSimple(st.academic_year));
     if (inYear) {
@@ -177,6 +185,7 @@ function matchIncomingRows(
     student: StudentRow;
     sourceRow: IncomingRosterRow;
     inNatural: boolean;
+    isOtherYear: boolean;
     matchType: "code" | "exact_name" | "lineage_name";
   }[] = [];
   const toCreate: IncomingRosterRow[] = [];
@@ -225,15 +234,23 @@ function matchIncomingRows(
           }
         }
 
-        // 3. Unique 3-token lineage match within the same academic year (e.g., 3-part vs 4-part name)
+        // 3. Unique 3-token lineage match (prefer same academic year, then fallback to other academic years for makeup students)
         if (!found && tokens.length >= 3) {
           const prefix3 = tokens.slice(0, 3).join(" ");
-          const pMatches = (byPrefix3InYear.get(prefix3) || []).filter(
+          const pMatchesYear = (byPrefix3InYear.get(prefix3) || []).filter(
             (s) => !usedStudentIds.has(s.id)
           );
-          if (pMatches.length === 1) {
-            found = pMatches[0];
+          if (pMatchesYear.length === 1) {
+            found = pMatchesYear[0];
             matchType = "lineage_name";
+          } else if (pMatchesYear.length === 0) {
+            const pMatchesAll = (byPrefix3All.get(prefix3) || []).filter(
+              (s) => !usedStudentIds.has(s.id)
+            );
+            if (pMatchesAll.length === 1) {
+              found = pMatchesAll[0];
+              matchType = "lineage_name";
+            }
           }
         }
       }
@@ -241,10 +258,14 @@ function matchIncomingRows(
 
     if (found) {
       usedStudentIds.add(found.id);
+      const isOtherYear =
+        !yearVariants.has(normalizeArabicSimple(found.academic_year)) &&
+        normalizeArabicSimple(found.academic_year) !== normalizeArabicSimple(ISOLATED_ACADEMIC_YEAR);
       matchedStudents.push({
         student: found,
         sourceRow: row,
         inNatural: naturalIdSet.has(found.id),
+        isOtherYear,
         matchType,
       });
     } else {
@@ -256,12 +277,14 @@ function matchIncomingRows(
   const toExclude = naturalStudents.filter((st) => !matchedIdSet.has(st.id));
   const matchedInNatural = matchedStudents.filter((m) => m.inNatural);
   const matchedFromOutside = matchedStudents.filter((m) => !m.inNatural);
+  const makeupFromOtherYears = matchedStudents.filter((m) => m.isOtherYear);
 
   return {
     cleanRowsCount: cleanRows.length,
     matchedStudents,
     matchedInNatural,
     matchedFromOutside,
+    makeupFromOtherYears,
     toCreate,
     toExclude,
   };
@@ -397,9 +420,13 @@ export async function POST(request: Request) {
           excelRowsCount: matchResult.cleanRowsCount,
           matchedInCourseCount: matchResult.matchedInNatural.length,
           matchedFromOutsideCount: matchResult.matchedFromOutside.length,
+          makeupFromOtherYearsCount: matchResult.makeupFromOtherYears.length,
           toCreateCount: matchResult.toCreate.length,
           toExcludeCount: matchResult.toExclude.length,
           finalTotalCount: matchResult.matchedStudents.length + matchResult.toCreate.length,
+          makeupFromOtherYearsSample: matchResult.makeupFromOtherYears
+            .slice(0, 15)
+            .map((m) => `${m.student.full_name} (${m.student.academic_year})`),
           toCreateSample: matchResult.toCreate.slice(0, 15).map((r) => r.full_name),
           toExcludeSample: matchResult.toExclude.slice(0, 15).map((s) => s.full_name),
         },
@@ -492,7 +519,10 @@ export async function POST(request: Request) {
       };
 
       for (const m of matchResult.matchedStudents) {
-        if (m.sourceRow.section) {
+        if (m.isOtherYear) {
+          // طلاب الفرق الأخرى يُضافون تلقائياً في سكشن «تخلفات» بنفس آلية التخلفات في النظام
+          nextOverrides[m.student.id] = "تخلفات";
+        } else if (m.sourceRow.section) {
           nextOverrides[m.student.id] = m.sourceRow.section;
         }
       }
@@ -547,6 +577,7 @@ export async function POST(request: Request) {
         course: updatedCourse,
         summary: {
           matchedCount: matchResult.matchedStudents.length,
+          makeupCount: matchResult.makeupFromOtherYears.length,
           createdCount: createdStudents.length,
           excludedCount: nextExcluded.length,
           finalCount: matchResult.matchedStudents.length + createdStudents.length,
