@@ -3,10 +3,11 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/core/supabase";
-import { AlertTriangle, Calendar, Camera, CheckCircle2, Download, Edit3, Layers, MoreVertical, PinOff, RefreshCw, Settings, Trash2, Users, Zap } from "lucide-react";
+import { AlertTriangle, Calendar, Camera, CheckCircle2, Download, Edit3, FileSpreadsheet, Layers, MoreVertical, PinOff, RefreshCw, Settings, Trash2, Users, Zap } from "lucide-react";
 import { forceDownloadFacultyOfflinePack } from "@/lib/admin/preloadFacultyData";
 import { staffFetch } from "@/lib/auth/staffAuthFetch";
 import ManageCourseSectionsModal from "@/components/courses/ManageCourseSectionsModal";
+import UpdateCourseRosterModal from "@/components/courses/UpdateCourseRosterModal";
 
 interface CoursesListProps {
   user: any;
@@ -56,6 +57,7 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
   const [courseToRename, setCourseToRename] = useState<any>(null);
   const [newName, setNewName] = useState("");
   const [courseToManageSections, setCourseToManageSections] = useState<any>(null);
+  const [courseToUpdateRoster, setCourseToUpdateRoster] = useState<any>(null);
   const [courseToDelete, setCourseToDelete] = useState<any>(null);
   const [courseToShare, setCourseToShare] = useState<any>(null);
   const [colleagueName, setColleagueName] = useState("");
@@ -821,6 +823,19 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
                       <span>إدارة السكاشن</span>
                     </div>
                     <div
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setActiveMenuId(null);
+                        setCourseToUpdateRoster(course);
+                      }}
+                      style={{ padding: "11px 14px", cursor: "pointer", borderBottom: "1px solid var(--border)", fontSize: "13px", color: "var(--text)", display: "flex", alignItems: "center", gap: "8px", fontWeight: 500 }}
+                      onMouseOver={(e) => e.currentTarget.style.background = "var(--surface-hover)"}
+                      onMouseOut={(e) => e.currentTarget.style.background = "transparent"}
+                    >
+                      <FileSpreadsheet size={14} strokeWidth={1.5} color="var(--success-ink)" />
+                      <span>تحديث قائمة الطلاب</span>
+                    </div>
+                    <div
                       onClick={(e) => togglePinAttendance(e, course)}
                       style={{ padding: "11px 14px", cursor: "pointer", borderBottom: "1px solid var(--border)", fontSize: "13px", color: "var(--text)", display: "flex", alignItems: "center", gap: "8px", fontWeight: 500 }}
                       onMouseOver={(e) => e.currentTarget.style.background = "var(--surface-hover)"}
@@ -1002,6 +1017,22 @@ export default function CoursesList({ user, refreshTrigger }: CoursesListProps) 
         isOpen={Boolean(courseToManageSections)}
         course={courseToManageSections}
         onClose={() => setCourseToManageSections(null)}
+        onUpdated={(updated) => {
+          setCourses((prev) => {
+            const next = prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c));
+            try {
+              localStorage.setItem(`cached_courses_${user.id}`, JSON.stringify(next));
+            } catch {}
+            return next;
+          });
+        }}
+      />
+
+      {/* Update Course Roster Modal */}
+      <UpdateCourseRosterModal
+        isOpen={Boolean(courseToUpdateRoster)}
+        course={courseToUpdateRoster}
+        onClose={() => setCourseToUpdateRoster(null)}
         onUpdated={(updated) => {
           setCourses((prev) => {
             const next = prev.map((c) => (c.id === updated.id ? { ...c, ...updated } : c));

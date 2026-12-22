@@ -36,6 +36,8 @@ import { formatInstructorTitle } from "@/lib/courses/academicHelper";
 import { ARABIC_WEEK_ORDINALS, formatLocalDateKey, resolveOfficialTermBounds } from "@/lib/core/termHelper";
 import { staffFetch } from "@/lib/auth/staffAuthFetch";
 import ManageCourseSectionsModal from "@/components/courses/ManageCourseSectionsModal";
+import UpdateCourseRosterModal from "@/components/courses/UpdateCourseRosterModal";
+import { FileSpreadsheet } from "lucide-react";
 
 const getWeekRangeFromKey = (key: string) => {
   const parts = String(key || '').split('-').map(Number);
@@ -230,6 +232,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
   // Settings Modal state
   const [showSettingsModal, setShowSettingsModal] = useState(false);
   const [showManageSectionsModal, setShowManageSectionsModal] = useState(false);
+  const [showUpdateRosterModal, setShowUpdateRosterModal] = useState(false);
   const [absenceLimit, setAbsenceLimit] = useState("3");
 
   // Week Picker state
@@ -2052,6 +2055,51 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
                   فتح الإدارة
                 </button>
               </div>
+
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  background: "var(--bg-deep)",
+                  padding: "11px 14px",
+                  borderRadius: "10px",
+                  border: "1px solid var(--border)",
+                  gap: "10px",
+                  marginTop: "8px",
+                }}
+              >
+                <div>
+                  <div style={{ color: "var(--text)", fontSize: "13px", fontWeight: 600, display: "flex", alignItems: "center", gap: "6px" }}>
+                    <FileSpreadsheet size={15} strokeWidth={1.5} color="var(--success-ink)" />
+                    <span>تحديث قائمة الطلاب</span>
+                  </div>
+                  <div style={{ color: "var(--text-secondary)", fontSize: "11.5px", marginTop: "3px" }}>
+                    رفع ملف إكسيل وربط قائمة طلاب هذا المقرر فقط
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowSettingsModal(false);
+                    setShowUpdateRosterModal(true);
+                  }}
+                  style={{
+                    background: "var(--success)",
+                    color: "#ffffff",
+                    border: "1px solid var(--success)",
+                    padding: "7px 12px",
+                    borderRadius: "8px",
+                    fontSize: "12px",
+                    fontWeight: 600,
+                    cursor: "pointer",
+                    whiteSpace: "nowrap",
+                    margin: 0,
+                  }}
+                >
+                  تحديث القائمة
+                </button>
+              </div>
             </div>
 
             <div style={{ marginBottom: "16px" }}>
@@ -2200,6 +2248,17 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
               setSelectedSection(nextCourse.sections[0]);
             }
           }
+          fetchData();
+        }}
+      />
+
+      <UpdateCourseRosterModal
+        isOpen={showUpdateRosterModal}
+        course={course}
+        onClose={() => setShowUpdateRosterModal(false)}
+        onUpdated={(updated) => {
+          const nextCourse = { ...course, ...updated };
+          setCourse(nextCourse);
           fetchData();
         }}
       />

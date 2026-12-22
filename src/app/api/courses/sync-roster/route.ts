@@ -1,0 +1,569 @@
+import { NextResponse } from "next/server";
+import { createClient } from "@supabase/supabase-js";
+import { requireStaff } from "@/lib/auth/serverAuth";
+import { canonicalizeArabicName } from "@/lib/courses/controlSheetEngine";
+import { formatStudentCode, getAcademicYearVariants } from "@/lib/students/codeHelper";
+
+export const dynamic = "force-dynamic";
+
+const supabaseAdmin = createClient(
+  process.env.NEXT_PUBLIC_SUPABASE_URL!,
+  process.env.SUPABASE_SERVICE_ROLE_KEY!,
+  { auth: { persistSession: false } }
+);
+
+interface IncomingRosterRow {
+  full_name: string;
+  student_code?: string;
+  section?: string;
+}
+
+interface StudentRow {
+  id: string;
+  full_name: string;
+  student_code: string;
+  academic_year: string;
+  section: string | null;
+  is_active: boolean | null;
+}
+
+const ISOLATED_ACADEMIC_YEAR = "مضاف بالمقرر";
+
+function normalizeArabicSimple(str: string = ""): string {
+  return String(str || "")
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function normalizeSectionValue(raw?: string | null): string {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  // Convert Arabic-Indic digits to Latin digits
+  const converted = s.replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)));
+  // Extract pure section number if formatted like "سكشن 3" or "س 3"
+  const m = converted.match(/^(?:سكشن|س|مجموعة|section|sec)?\s*[:\-]?\s*(\d+)$/i);
+  return m ? m[1] : converted.slice(0, 30);
+}
+
+function isNaturallyInCourse(course: any, student: StudentRow): boolean {
+  const variants = getAcademicYearVariants(String(course.academic_year || ""));
+  const yearSet = new Set(variants.map((v) => normalizeArabicSimple(v)));
+  if (!yearSet.has(normalizeArabicSimple(student.academic_year))) {
+    return false;
+  }
+
+  if (course.course_type === "lectures") return true;
+
+  const courseSecs: string[] = Array.isArray(course.sections)
+    ? course.sections.map((s: any) => normalizeArabicSimple(String(s))).filter(Boolean)
+    : [];
+
+  if (courseSecs.length === 0) return true;
+  if (courseSecs.some((s) => s === "عام" || s === "الكل" || s === "جميع السكاشن")) return true;
+
+  const override = course.student_section_overrides?.[student.id];
+  const effectiveSec = normalizeArabicSimple(String(override || student.section || ""));
+  return courseSecs.includes(effectiveSec);
+}
+
+async function fetchAllActiveStudents(): Promise<StudentRow[]> {
+  const all: StudentRow[] = [];
+  let from = 0;
+  while (true) {
+    const { data, error } = await supabaseAdmin
+      .from("students")
+      .select("id, full_name, student_code, academic_year, section, is_active")
+      .eq("is_active", true)
+      .range(from, from + 999);
+    if (error) throw new Error(error.message);
+    if (!data || data.length === 0) break;
+    all.push(...(data as StudentRow[]));
+    if (data.length < 1000) break;
+    from += 1000;
+  }
+  return all;
+}
+
+function computeCurrentEnrolledStudents(course: any, allStudents: StudentRow[]): StudentRow[] {
+  const excludedSet = new Set<string>(
+    Array.isArray(course.excluded_students) ? course.excluded_students.map(String) : []
+  );
+  const makeupSet = new Set<string>(
+    Array.isArray(course.makeup_students) ? course.makeup_students.map(String) : []
+  );
+
+  const result: StudentRow[] = [];
+  for (const st of allStudents) {
+    if (excludedSet.has(st.id)) continue;
+    if (makeupSet.has(st.id) || makeupSet.has(st.student_code)) {
+      result.push(st);
+      continue;
+    }
+    if (isNaturallyInCourse(course, st)) {
+      result.push(st);
+    }
+  }
+  return result;
+}
+
+function matchIncomingRows(
+  course: any,
+  allStudents: StudentRow[],
+  rawRows: IncomingRosterRow[]
+) {
+  const naturalStudents = allStudents.filter((st) => isNaturallyInCourse(course, st));
+  const naturalIdSet = new Set(naturalStudents.map((s) => s.id));
+
+  const yearVariants = new Set(
+    getAcademicYearVariants(String(course.academic_year || "")).map((v) =>
+      normalizeArabicSimple(v)
+    )
+  );
+
+  // Build fast lookup indexes
+  const byCode = new Map<string, StudentRow>();
+  const byCanonicalAll = new Map<string, StudentRow[]>();
+  const byCanonicalInYear = new Map<string, StudentRow[]>();
+  const byPrefix3InYear = new Map<string, StudentRow[]>();
+
+  for (const st of allStudents) {
+    const codeNorm = formatStudentCode(st.student_code);
+    if (codeNorm) byCode.set(codeNorm, st);
+    if (st.student_code) byCode.set(String(st.student_code).trim(), st);
+
+    const { canonicalFull: canonical, tokens } = canonicalizeArabicName(st.full_name || "");
+    if (!canonical) continue;
+
+    const listAll = byCanonicalAll.get(canonical) || [];
+    listAll.push(st);
+    byCanonicalAll.set(canonical, listAll);
+
+    const inYear = yearVariants.has(normalizeArabicSimple(st.academic_year));
+    if (inYear) {
+      const listYear = byCanonicalInYear.get(canonical) || [];
+      listYear.push(st);
+      byCanonicalInYear.set(canonical, listYear);
+
+      if (tokens.length >= 3) {
+        const prefix3 = tokens.slice(0, 3).join(" ");
+        const pList = byPrefix3InYear.get(prefix3) || [];
+        pList.push(st);
+        byPrefix3InYear.set(prefix3, pList);
+      }
+    }
+  }
+
+  // Deduplicate incoming rows cleanly
+  const seenRowKeys = new Set<string>();
+  const cleanRows: IncomingRosterRow[] = [];
+  for (const r of rawRows) {
+    const name = String(r.full_name || "").replace(/\s+/g, " ").trim();
+    if (!name || name.length < 2) continue;
+    const code = String(r.student_code || "").trim();
+    const section = normalizeSectionValue(r.section);
+    const { canonicalFull: canonical } = canonicalizeArabicName(name);
+    const dedupKey = code ? `code:${formatStudentCode(code)}` : `name:${canonical || name}`;
+    if (seenRowKeys.has(dedupKey)) continue;
+    seenRowKeys.add(dedupKey);
+    cleanRows.push({ full_name: name, student_code: code || undefined, section: section || undefined });
+  }
+
+  const matchedStudents: {
+    student: StudentRow;
+    sourceRow: IncomingRosterRow;
+    inNatural: boolean;
+    matchType: "code" | "exact_name" | "lineage_name";
+  }[] = [];
+  const toCreate: IncomingRosterRow[] = [];
+  const usedStudentIds = new Set<string>();
+
+  for (const row of cleanRows) {
+    let found: StudentRow | null = null;
+    let matchType: "code" | "exact_name" | "lineage_name" = "exact_name";
+
+    // 1. Exact student code match
+    if (row.student_code) {
+      const codeNorm = formatStudentCode(row.student_code);
+      const candidate = byCode.get(codeNorm) || byCode.get(row.student_code);
+      if (candidate && !usedStudentIds.has(candidate.id)) {
+        found = candidate;
+        matchType = "code";
+      }
+    }
+
+    // 2. Exact canonical Arabic full name match (prefer same academic year)
+    if (!found) {
+      const { canonicalFull: canonical, tokens } = canonicalizeArabicName(row.full_name);
+      if (canonical) {
+        const yearMatches = (byCanonicalInYear.get(canonical) || []).filter(
+          (s) => !usedStudentIds.has(s.id)
+        );
+        if (yearMatches.length === 1) {
+          found = yearMatches[0];
+          matchType = "exact_name";
+        } else if (yearMatches.length > 1) {
+          // Prefer student already in natural course sections
+          const nat = yearMatches.find((s) => naturalIdSet.has(s.id));
+          found = nat || yearMatches[0];
+          matchType = "exact_name";
+        } else {
+          const allMatches = (byCanonicalAll.get(canonical) || []).filter(
+            (s) => !usedStudentIds.has(s.id)
+          );
+          if (allMatches.length === 1) {
+            found = allMatches[0];
+            matchType = "exact_name";
+          } else if (allMatches.length > 1) {
+            const nat = allMatches.find((s) => naturalIdSet.has(s.id));
+            found = nat || allMatches[0];
+            matchType = "exact_name";
+          }
+        }
+
+        // 3. Unique 3-token lineage match within the same academic year (e.g., 3-part vs 4-part name)
+        if (!found && tokens.length >= 3) {
+          const prefix3 = tokens.slice(0, 3).join(" ");
+          const pMatches = (byPrefix3InYear.get(prefix3) || []).filter(
+            (s) => !usedStudentIds.has(s.id)
+          );
+          if (pMatches.length === 1) {
+            found = pMatches[0];
+            matchType = "lineage_name";
+          }
+        }
+      }
+    }
+
+    if (found) {
+      usedStudentIds.add(found.id);
+      matchedStudents.push({
+        student: found,
+        sourceRow: row,
+        inNatural: naturalIdSet.has(found.id),
+        matchType,
+      });
+    } else {
+      toCreate.push(row);
+    }
+  }
+
+  const matchedIdSet = new Set(matchedStudents.map((m) => m.student.id));
+  const toExclude = naturalStudents.filter((st) => !matchedIdSet.has(st.id));
+  const matchedInNatural = matchedStudents.filter((m) => m.inNatural);
+  const matchedFromOutside = matchedStudents.filter((m) => !m.inNatural);
+
+  return {
+    cleanRowsCount: cleanRows.length,
+    matchedStudents,
+    matchedInNatural,
+    matchedFromOutside,
+    toCreate,
+    toExclude,
+  };
+}
+
+export async function POST(request: Request) {
+  const guard = await requireStaff(request);
+  if (!guard.ok) return guard.response;
+
+  try {
+    const body = await request.json();
+    const action = String(body.action || "").trim();
+    const courseId = String(body.course_id || "").trim();
+
+    if (!courseId) {
+      return NextResponse.json(
+        { success: false, message: "معرف المقرر مطلوب" },
+        { status: 400 }
+      );
+    }
+
+    const { data: course, error: courseErr } = await supabaseAdmin
+      .from("courses")
+      .select("*")
+      .eq("id", courseId)
+      .maybeSingle();
+
+    if (courseErr || !course) {
+      return NextResponse.json(
+        { success: false, message: "لم يتم العثور على المقرر المطلوب" },
+        { status: 404 }
+      );
+    }
+
+    const canManage =
+      guard.ctx.isAdmin ||
+      course.teacher_id === guard.ctx.user.id ||
+      (Array.isArray(course.shared_with) && course.shared_with.includes(guard.ctx.user.id));
+
+    if (!canManage) {
+      return NextResponse.json(
+        { success: false, message: "غير مصرح لك بتعديل قائمة طلاب هذا المقرر" },
+        { status: 403 }
+      );
+    }
+
+    // 1. INFO: return current enrolled count + last sync metadata
+    if (action === "info") {
+      const allStudents = await fetchAllActiveStudents();
+      const currentEnrolled = computeCurrentEnrolledStudents(course, allStudents);
+      const lastSync = course.custom_week_names?.__roster_sync__ || null;
+
+      return NextResponse.json({
+        success: true,
+        currentCount: currentEnrolled.length,
+        lastSync,
+      });
+    }
+
+    // 2. RESET: restore previous course roster backup
+    if (action === "reset") {
+      const customNames = { ...(course.custom_week_names || {}) };
+      const syncMeta = customNames.__roster_sync__;
+      const backup = syncMeta?.previous_backup;
+
+      const restoredExcluded = Array.isArray(backup?.excluded_students)
+        ? backup.excluded_students
+        : [];
+      const restoredMakeup = Array.isArray(backup?.makeup_students)
+        ? backup.makeup_students
+        : [];
+      const restoredOverrides =
+        backup?.student_section_overrides && typeof backup.student_section_overrides === "object"
+          ? backup.student_section_overrides
+          : {};
+
+      delete customNames.__roster_sync__;
+
+      const { data: updatedCourse, error: updErr } = await supabaseAdmin
+        .from("courses")
+        .update({
+          excluded_students: restoredExcluded,
+          makeup_students: restoredMakeup,
+          student_section_overrides: restoredOverrides,
+          custom_week_names: customNames,
+        })
+        .eq("id", courseId)
+        .select("*")
+        .single();
+
+      if (updErr) {
+        return NextResponse.json(
+          { success: false, message: updErr.message || "تعذر استعادة القائمة الأصلية" },
+          { status: 500 }
+        );
+      }
+
+      const allStudents = await fetchAllActiveStudents();
+      const restoredCount = computeCurrentEnrolledStudents(updatedCourse, allStudents).length;
+
+      return NextResponse.json({
+        success: true,
+        course: updatedCourse,
+        currentCount: restoredCount,
+        message: "تمت استعادة قائمة طلاب المقرر الأصلية بنجاح",
+      });
+    }
+
+    const rawRows: IncomingRosterRow[] = Array.isArray(body.rows) ? body.rows : [];
+    if (rawRows.length === 0) {
+      return NextResponse.json(
+        { success: false, message: "لم يتم العثور على أسماء طلاب صالحة في الملف" },
+        { status: 400 }
+      );
+    }
+    if (rawRows.length > 3000) {
+      return NextResponse.json(
+        { success: false, message: "الحد الأقصى لعدد الطلاب في الملف الواحد هو 3000 طالب" },
+        { status: 400 }
+      );
+    }
+
+    const allStudents = await fetchAllActiveStudents();
+    const currentEnrolled = computeCurrentEnrolledStudents(course, allStudents);
+    const matchResult = matchIncomingRows(course, allStudents, rawRows);
+
+    // 3. PREVIEW: show exact breakdown before linking
+    if (action === "preview") {
+      return NextResponse.json({
+        success: true,
+        preview: {
+          currentCount: currentEnrolled.length,
+          excelRowsCount: matchResult.cleanRowsCount,
+          matchedInCourseCount: matchResult.matchedInNatural.length,
+          matchedFromOutsideCount: matchResult.matchedFromOutside.length,
+          toCreateCount: matchResult.toCreate.length,
+          toExcludeCount: matchResult.toExclude.length,
+          finalTotalCount: matchResult.matchedStudents.length + matchResult.toCreate.length,
+          toCreateSample: matchResult.toCreate.slice(0, 15).map((r) => r.full_name),
+          toExcludeSample: matchResult.toExclude.slice(0, 15).map((s) => s.full_name),
+        },
+      });
+    }
+
+    // 4. APPLY: create isolated course-only students for missing names & update THIS course only
+    if (action === "apply") {
+      const fileName = String(body.file_name || "ملف إكسيل").slice(0, 160);
+      const existingCodes = new Set<string>(
+        allStudents.map((s) => String(s.student_code || "").trim()).filter(Boolean)
+      );
+
+      // Also check inactive students' codes to guarantee zero unique constraint collision
+      const { data: inactiveCodes } = await supabaseAdmin
+        .from("students")
+        .select("student_code")
+        .eq("is_active", false);
+      (inactiveCodes || []).forEach((r: any) => {
+        if (r.student_code) existingCodes.add(String(r.student_code).trim());
+      });
+
+      const courseTag = courseId.replace(/-/g, "").slice(0, 4).toUpperCase();
+      let seq = 1;
+      const allocateUniqueCode = (preferred?: string): string => {
+        if (preferred) {
+          const formatted = formatStudentCode(preferred);
+          if (formatted && !existingCodes.has(formatted)) {
+            existingCodes.add(formatted);
+            return formatted;
+          }
+          const rawTrim = preferred.trim().slice(0, 30);
+          if (rawTrim && !existingCodes.has(rawTrim)) {
+            existingCodes.add(rawTrim);
+            return rawTrim;
+          }
+        }
+        while (true) {
+          const candidate = `C${courseTag}-${String(seq).padStart(3, "0")}`;
+          seq++;
+          if (!existingCodes.has(candidate)) {
+            existingCodes.add(candidate);
+            return candidate;
+          }
+        }
+      };
+
+      const defaultSection =
+        Array.isArray(course.sections) && course.sections.length > 0
+          ? String(course.sections[0]).trim()
+          : "عام";
+
+      const createdStudents: StudentRow[] = [];
+      if (matchResult.toCreate.length > 0) {
+        const rowsToInsert = matchResult.toCreate.map((r) => ({
+          full_name: r.full_name.slice(0, 180),
+          student_code: allocateUniqueCode(r.student_code),
+          academic_year: ISOLATED_ACADEMIC_YEAR,
+          section: r.section || defaultSection,
+          is_active: true,
+        }));
+
+        // Insert in chunks of 200 for reliability
+        for (let i = 0; i < rowsToInsert.length; i += 200) {
+          const chunk = rowsToInsert.slice(i, i + 200);
+          const { data: inserted, error: insErr } = await supabaseAdmin
+            .from("students")
+            .insert(chunk)
+            .select("id, full_name, student_code, academic_year, section, is_active");
+          if (insErr) {
+            return NextResponse.json(
+              { success: false, message: `تعذر إنشاء سجلات الطلاب الجدد: ${insErr.message}` },
+              { status: 500 }
+            );
+          }
+          if (inserted) createdStudents.push(...(inserted as StudentRow[]));
+        }
+      }
+
+      const nextExcluded = Array.from(new Set(matchResult.toExclude.map((s) => s.id)));
+      const nextMakeup = Array.from(
+        new Set([
+          ...matchResult.matchedFromOutside.map((m) => m.student.id),
+          ...createdStudents.map((s) => s.id),
+        ])
+      );
+
+      const nextOverrides: Record<string, string> = {
+        ...(course.student_section_overrides || {}),
+      };
+
+      for (const m of matchResult.matchedStudents) {
+        if (m.sourceRow.section) {
+          nextOverrides[m.student.id] = m.sourceRow.section;
+        }
+      }
+      createdStudents.forEach((st, idx) => {
+        const sec = matchResult.toCreate[idx]?.section || defaultSection;
+        if (sec) nextOverrides[st.id] = sec;
+      });
+
+      const existingSyncMeta = course.custom_week_names?.__roster_sync__;
+      const previousBackup = existingSyncMeta?.previous_backup || {
+        excluded_students: Array.isArray(course.excluded_students) ? course.excluded_students : [],
+        makeup_students: Array.isArray(course.makeup_students) ? course.makeup_students : [],
+        student_section_overrides: course.student_section_overrides || {},
+      };
+
+      const nextCustomWeekNames = {
+        ...(course.custom_week_names || {}),
+        __roster_sync__: {
+          synced_at: new Date().toISOString(),
+          synced_by: guard.ctx.user.id,
+          file_name: fileName,
+          matched_count: matchResult.matchedStudents.length,
+          created_count: createdStudents.length,
+          excluded_count: nextExcluded.length,
+          final_count: matchResult.matchedStudents.length + createdStudents.length,
+          created_student_ids: createdStudents.map((s) => s.id),
+          previous_backup: previousBackup,
+        },
+      };
+
+      const { data: updatedCourse, error: updateErr } = await supabaseAdmin
+        .from("courses")
+        .update({
+          excluded_students: nextExcluded,
+          makeup_students: nextMakeup,
+          student_section_overrides: nextOverrides,
+          custom_week_names: nextCustomWeekNames,
+        })
+        .eq("id", courseId)
+        .select("*")
+        .single();
+
+      if (updateErr) {
+        return NextResponse.json(
+          { success: false, message: updateErr.message || "تعذر حفظ قائمة طلاب المقرر" },
+          { status: 500 }
+        );
+      }
+
+      return NextResponse.json({
+        success: true,
+        course: updatedCourse,
+        summary: {
+          matchedCount: matchResult.matchedStudents.length,
+          createdCount: createdStudents.length,
+          excludedCount: nextExcluded.length,
+          finalCount: matchResult.matchedStudents.length + createdStudents.length,
+        },
+        message: "تم ربط وتحديث قائمة طلاب المقرر بنجاح دون التأثير على باقي النظام",
+      });
+    }
+
+    return NextResponse.json(
+      { success: false, message: "إجراء غير مدعوم" },
+      { status: 400 }
+    );
+  } catch (err: any) {
+    console.error("sync-roster error:", err);
+    return NextResponse.json(
+      { success: false, message: err?.message || "حدث خطأ غير متوقع أثناء تحديث القائمة" },
+      { status: 500 }
+    );
+  }
+}

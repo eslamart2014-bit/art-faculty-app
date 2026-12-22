@@ -3,9 +3,10 @@
 import { useEffect, useState, use } from "react";
 import useSWR from "swr";
 import { useRouter } from "next/navigation";
-import { ArrowRight, BarChart3, BookOpen, ClipboardCheck, GraduationCap, Layers, Shield, Star, Users } from "lucide-react";
+import { ArrowRight, BarChart3, BookOpen, ClipboardCheck, FileSpreadsheet, GraduationCap, Layers, Shield, Star, Users } from "lucide-react";
 import { supabase } from "@/lib/core/supabase";
 import ManageCourseSectionsModal from "@/components/courses/ManageCourseSectionsModal";
+import UpdateCourseRosterModal from "@/components/courses/UpdateCourseRosterModal";
 
 export default function CourseDashboard({ params }: { params: Promise<{ id: string }> }) {
   const router = useRouter();
@@ -45,6 +46,7 @@ export default function CourseDashboard({ params }: { params: Promise<{ id: stri
   };
   const [initialCourse] = useState(getCachedCourse);
   const [showManageSections, setShowManageSections] = useState(false);
+  const [showUpdateRoster, setShowUpdateRoster] = useState(false);
   const { data: course, error, mutate } = useSWR(`course_${resolvedParams.id}`, fetcher, {
     fallbackData: initialCourse,
     revalidateOnFocus: false
@@ -169,6 +171,27 @@ export default function CourseDashboard({ params }: { params: Promise<{ id: stri
               <Layers size={14} strokeWidth={1.5} />
               <span>إدارة السكاشن</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setShowUpdateRoster(true)}
+              style={{
+                background: "var(--bg-deep)",
+                border: "1px solid rgba(16, 185, 129, 0.35)",
+                color: "var(--success-ink)",
+                padding: "7px 14px",
+                borderRadius: "8px",
+                fontSize: "12.5px",
+                fontWeight: 600,
+                cursor: "pointer",
+                display: "inline-flex",
+                alignItems: "center",
+                gap: "6px",
+                margin: 0,
+              }}
+            >
+              <FileSpreadsheet size={14} strokeWidth={1.5} />
+              <span>تحديث قائمة الطلاب</span>
+            </button>
           </div>
         </div>
 
@@ -290,6 +313,15 @@ export default function CourseDashboard({ params }: { params: Promise<{ id: stri
         isOpen={showManageSections}
         course={course}
         onClose={() => setShowManageSections(false)}
+        onUpdated={(updated) => {
+          mutate({ ...course, ...updated }, false);
+        }}
+      />
+
+      <UpdateCourseRosterModal
+        isOpen={showUpdateRoster}
+        course={course}
+        onClose={() => setShowUpdateRoster(false)}
         onUpdated={(updated) => {
           mutate({ ...course, ...updated }, false);
         }}
