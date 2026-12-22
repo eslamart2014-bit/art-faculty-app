@@ -106,16 +106,24 @@ function normalizeForCheck(str: string): string {
     .toLowerCase();
 }
 
+export function cleanExcelStudentName(raw: string): string {
+  return String(raw || "")
+    // إزالة ملاحظات الحالة بين أقواس في نهاية الاسم مثل (باقي) أو (محول) أو (تخلفات) أو (دمج)
+    .replace(/\s*\([^)]{1,25}\)\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 export function isValidStudentHumanName(raw: string): boolean {
-  const cleaned = String(raw || "").replace(/\s+/g, " ").trim();
+  const cleaned = cleanExcelStudentName(raw);
   if (!cleaned) return false;
 
   // طول الاسم البشري المنطقي (استبعاد الترويسات الطويلة أو الخلايا القصيرة جداً)
-  if (cleaned.length < 5 || cleaned.length > 65) return false;
+  if (cleaned.length < 5 || cleaned.length > 75) return false;
 
   // استبعاد أي نص يحتوي على أرقام (تواريخ، أوقات، أرقام صفحات، أكواد) أو رموز تقنية
   if (/[0-9٠-٩]/.test(cleaned)) return false;
-  if (/[\/\\:=#@*%$<>|{}\[\]()!?]/.test(cleaned)) return false;
+  if (/[\/\\:=#@*%$<>|{}\[\]!?]/.test(cleaned)) return false;
 
   const norm = normalizeForCheck(cleaned);
   if (FORBIDDEN_EXACT_WORDS.has(norm)) return false;
@@ -127,9 +135,9 @@ export function isValidStudentHumanName(raw: string): boolean {
     }
   }
 
-  // عدد الكلمات: اسم الطالب العربي يتكون من كلمتين إلى 6 كلمات فقط
+  // عدد الكلمات: اسم الطالب العربي يتكون من كلمتين إلى 7 كلمات (يدعم الأسماء المركبة الرباعية/الخماسية)
   const words = cleaned.split(/\s+/).filter(Boolean);
-  if (words.length < 2 || words.length > 6) return false;
+  if (words.length < 2 || words.length > 7) return false;
 
   // يجب أن تكون كل كلمة مكونة من حروف عربية صافية (مع السماح بالشرطة البسيطة فقط إن وجدت)
   const arabicLetterCount = (cleaned.match(/[\u0600-\u06FF]/g) || []).length;

@@ -538,13 +538,15 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
         timeoutPromise
       ]) as any;
 
+      const makeupIdSet = new Set<string>(
+        Array.isArray(courseData.makeup_students) ? courseData.makeup_students.map(String) : []
+      );
       let combinedStudents = [...(studentsData || [])];
-      if (courseData.makeup_students && courseData.makeup_students.length > 0) {
+      if (makeupIdSet.size > 0) {
         const { data: makeup } = await supabase
           .from("students")
           .select("id, section, is_active, academic_year")
-          .in("id", courseData.makeup_students)
-          .eq("is_active", true);
+          .in("id", Array.from(makeupIdSet));
         if (makeup) {
           const existingIds = new Set(combinedStudents.map((s: any) => s.id));
           makeup.forEach((m: any) => {
@@ -555,8 +557,10 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
 
       const excluded = courseData.excluded_students || [];
       const activeStudents = combinedStudents.filter((s: any) => {
-        if (s.is_active === false) return false;
         if (excluded.includes(s.id)) return false;
+        // الطلاب المضافون صراحة في makeup_students (تخلفات / طلاب المقرر) يُحسبون دائماً
+        if (makeupIdSet.has(s.id)) return true;
+        if (s.is_active === false) return false;
         if (courseData.sections && Array.isArray(courseData.sections) && courseData.sections.length > 0) {
           return courseData.sections.includes(String(s.section));
         }
@@ -566,7 +570,8 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
       const studentSecMap = new Map<string, string>();
       const countBySec: Record<string, number> = {};
       activeStudents.forEach((s: any) => {
-        const sec = String(s.section || 'عام');
+        const overrideSec = courseData.student_section_overrides?.[s.id];
+        const sec = String(overrideSec || (makeupIdSet.has(s.id) ? 'تخلفات' : s.section || 'عام'));
         studentSecMap.set(s.id, sec);
         countBySec[sec] = (countBySec[sec] || 0) + 1;
       });
@@ -841,12 +846,16 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
         const { data: makeup } = await supabase
           .from("students")
           .select("id, full_name, student_code, section, academic_year, is_active")
-          .in("id", course.makeup_students)
-          .eq("is_active", true);
+          .in("id", course.makeup_students);
         if (makeup) {
           const eligibleIds = new Set(eligible.map(s => s.id));
           makeup.forEach((m: any) => {
-            if (!eligibleIds.has(m.id) && !excluded.includes(m.id) && m.is_active !== false) eligible.push(m);
+            if (!eligibleIds.has(m.id) && !excluded.includes(m.id)) {
+              eligible.push({
+                ...m,
+                section: course.student_section_overrides?.[m.id] || 'تخلفات',
+              });
+            }
           });
         }
       }
@@ -1810,12 +1819,32 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
                   className="tabular-nums"
                   style={{ flex: 1, padding: "7px 10px", background: "var(--bg-deep)", border: "1px solid var(--border-light)", borderRadius: "8px", color: "var(--text)", fontSize: "12px", fontWeight: 500, outline: "none", cursor: "pointer", margin: 0 }}
                 >
-                  <option value="ALL">جميع السكاشن (إجمالي المقرر: {totalCourseStudents} طالب)</option>
+                  <option value="ALL">
+                    {(() => {
+                      const makeupTotal = Array.isArray(course?.makeup_students) ? course.makeup_students.length : 0;
+                      const newIdsCount = Array.isArray(course?.custom_week_names?.__roster_sync__?.created_student_ids)
+                        ? course.custom_week_names.__roster_sync__.created_student_ids.filter((id: string) =>
+                            Array.isArray(course?.makeup_students) && course.makeup_students.includes(id)
+                          ).length
+                        : 0;
+                      const pureMakeup = Math.max(0, makeupTotal - newIdsCount);
+                      const breakdown =
+                        newIdsCount > 0 || pureMakeup > 0
+                          ? ` (جدد: ${newIdsCount} • تخلفات: ${pureMakeup})`
+                          : "";
+                      return `جميع السكاشن — الإجمالي: ${totalCourseStudents} طالب${breakdown}`;
+                    })()}
+                  </option>
                   {course.sections.map((sec: string) => (
                     <option key={sec} value={sec}>
                       سكشن {sec} ({studentsCountBySection[sec] || 0} طالب)
                     </option>
                   ))}
+                  {(studentsCountBySection["تخلفات"] || 0) > 0 && (
+                    <option value="تخلفات">
+                      سكشن تخلفات ({studentsCountBySection["تخلفات"]} طالب)
+                    </option>
+                  )}
                 </select>
               </div>
             )}

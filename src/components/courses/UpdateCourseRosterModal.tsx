@@ -22,7 +22,7 @@ import {
   type ParsedControlWorkbook,
   type ParsedSheetColumn,
 } from "@/lib/courses/controlSheetEngine";
-import { isValidStudentHumanName } from "@/lib/courses/studentNameValidator";
+import { cleanExcelStudentName, isValidStudentHumanName } from "@/lib/courses/studentNameValidator";
 
 interface UpdateCourseRosterModalProps {
   isOpen: boolean;
@@ -75,6 +75,8 @@ export default function UpdateCourseRosterModal({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const [currentCount, setCurrentCount] = useState<number | null>(null);
+  const [makeupCount, setMakeupCount] = useState<number>(0);
+  const [newCount, setNewCount] = useState<number>(0);
   const [lastSync, setLastSync] = useState<any>(null);
   const [loadingInfo, setLoadingInfo] = useState(false);
 
@@ -123,6 +125,8 @@ export default function UpdateCourseRosterModal({
         const data = await res.json().catch(() => ({}));
         if (!cancelled && res.ok && data.success) {
           setCurrentCount(typeof data.currentCount === "number" ? data.currentCount : 0);
+          setMakeupCount(typeof data.makeupCount === "number" ? data.makeupCount : 0);
+          setNewCount(typeof data.newCount === "number" ? data.newCount : 0);
           setLastSync(data.lastSync || null);
         }
       } catch {
@@ -158,7 +162,7 @@ export default function UpdateCourseRosterModal({
     const list: { full_name: string; student_code?: string; section?: string }[] = [];
     for (const row of activeSheet.allRows) {
       if (row.excelRowNumber <= headerRow) continue;
-      const rawName = String(row.cells[nameCol] || "").replace(/\s+/g, " ").trim();
+      const rawName = cleanExcelStudentName(String(row.cells[nameCol] || ""));
       if (isLikelyNonStudentName(rawName)) continue;
       const rawCode = codeCol ? String(row.cells[codeCol] || "").trim() : "";
       const rawSec = sectionCol ? String(row.cells[sectionCol] || "").trim() : "";
@@ -316,6 +320,8 @@ export default function UpdateCourseRosterModal({
 
       const summary = data.summary || {};
       setCurrentCount(typeof summary.finalCount === "number" ? summary.finalCount : extractedRows.length);
+      setMakeupCount(typeof summary.makeupCount === "number" ? summary.makeupCount : 0);
+      setNewCount(typeof summary.createdCount === "number" ? summary.createdCount : 0);
       setLastSync(data.course?.custom_week_names?.__roster_sync__ || null);
       setSuccessMsg(
         `✅ تم ربط قائمة طلاب المقرر بنجاح! الإجمالي الحالي: ${summary.finalCount ?? extractedRows.length} طالب` +
@@ -358,6 +364,8 @@ export default function UpdateCourseRosterModal({
         onUpdated(data.course);
       }
       setCurrentCount(typeof data.currentCount === "number" ? data.currentCount : null);
+      setMakeupCount(typeof data.makeupCount === "number" ? data.makeupCount : 0);
+      setNewCount(typeof data.newCount === "number" ? data.newCount : 0);
       setLastSync(null);
       setSuccessMsg("✅ تمت استعادة قائمة طلاب المقرر الأصلية بنجاح.");
     } catch (err: any) {
@@ -476,10 +484,17 @@ export default function UpdateCourseRosterModal({
               </div>
               <div>
                 <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
-                  عدد الطلاب الحاليين في المقرر
+                  إجمالي الطلاب الحاليين في المقرر
                 </div>
-                <div className="tabular-nums" style={{ fontSize: "18px", fontWeight: 700, color: "var(--text)", marginTop: "2px" }}>
-                  {loadingInfo ? "جاري الحساب..." : currentCount !== null ? `${currentCount} طالب` : "—"}
+                <div className="tabular-nums" style={{ display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap", marginTop: "2px" }}>
+                  <span style={{ fontSize: "18px", fontWeight: 700, color: "var(--text)" }}>
+                    {loadingInfo ? "جاري الحساب..." : currentCount !== null ? `${currentCount} طالب` : "—"}
+                  </span>
+                  {!loadingInfo && currentCount !== null && (
+                    <span style={{ fontSize: "11px", color: "var(--text-secondary)", fontWeight: 500 }}>
+                      (جدد: <strong style={{ color: "var(--accent-ink)" }}>{newCount}</strong> • تخلفات: <strong style={{ color: "#fda4af" }}>{makeupCount}</strong>)
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
@@ -790,8 +805,13 @@ export default function UpdateCourseRosterModal({
                       مستبعدون من المقرر: <strong>{preview.toExcludeCount}</strong>
                     </div>
                   </div>
-                  <div className="tabular-nums" style={{ color: "var(--text)", borderTop: "1px solid var(--border)", paddingTop: "6px", marginTop: "2px" }}>
-                    الإجمالي النهائي بعد الربط: <strong>{preview.finalTotalCount} طالب</strong>
+                  <div className="tabular-nums" style={{ color: "var(--text)", borderTop: "1px solid var(--border)", paddingTop: "6px", marginTop: "2px", display: "flex", alignItems: "baseline", gap: "6px", flexWrap: "wrap" }}>
+                    <span>
+                      الإجمالي النهائي بعد الربط: <strong>{preview.finalTotalCount} طالب</strong>
+                    </span>
+                    <span style={{ fontSize: "11px", color: "var(--text-secondary)" }}>
+                      (جدد: <strong style={{ color: "var(--accent-ink)" }}>{preview.toCreateCount}</strong> • تخلفات: <strong style={{ color: "#fda4af" }}>{preview.makeupFromOtherYearsCount || 0}</strong>)
+                    </span>
                   </div>
                   {preview.makeupFromOtherYearsSample && preview.makeupFromOtherYearsSample.length > 0 && (
                     <div style={{ fontSize: "11px", color: "#fda4af", borderTop: "1px solid var(--border)", paddingTop: "6px" }}>

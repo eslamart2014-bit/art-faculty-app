@@ -187,7 +187,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
             )
           : Promise.resolve([]),
         courseData?.makeup_students?.length > 0
-          ? supabase.from('students').select('id, full_name, student_code, academic_year, section, is_active').in('id', courseData.makeup_students).eq('is_active', true)
+          ? supabase.from('students').select('id, full_name, student_code, academic_year, section, is_active').in('id', courseData.makeup_students)
           : Promise.resolve({ data: [] }),
         userRes.data?.user
           ? supabase.from('profiles').select('full_name, degree, role').eq('id', userRes.data.user.id).single()

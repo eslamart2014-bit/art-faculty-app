@@ -193,7 +193,7 @@ export async function POST(request: Request) {
           delete nextOverrides[pending.id];
 
           const isSameYear = yearVariants.has(normalizeArabicSimple(realSt.academic_year));
-          if (!isSameYear) {
+          if (!isSameYear || realSt.is_active === false) {
             nextMakeup.add(realSt.id);
             nextOverrides[realSt.id] = "تخلفات";
           } else {

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { requireStaff } from "@/lib/auth/serverAuth";
 import { canonicalizeArabicName } from "@/lib/courses/controlSheetEngine";
-import { isPendingStudentCode, isValidStudentHumanName } from "@/lib/courses/studentNameValidator";
+import { cleanExcelStudentName, isPendingStudentCode, isValidStudentHumanName } from "@/lib/courses/studentNameValidator";
 import { formatStudentCode, getAcademicYearVariants } from "@/lib/students/codeHelper";
 
 export const dynamic = "force-dynamic";
@@ -72,14 +72,13 @@ function isNaturallyInCourse(course: any, student: StudentRow): boolean {
   return courseSecs.includes(effectiveSec);
 }
 
-async function fetchAllActiveStudents(): Promise<StudentRow[]> {
+async function fetchAllStudents(): Promise<StudentRow[]> {
   const all: StudentRow[] = [];
   let from = 0;
   while (true) {
     const { data, error } = await supabaseAdmin
       .from("students")
       .select("id, full_name, student_code, academic_year, section, is_active")
-      .eq("is_active", true)
       .range(from, from + 999);
     if (error) throw new Error(error.message);
     if (!data || data.length === 0) break;
@@ -90,26 +89,55 @@ async function fetchAllActiveStudents(): Promise<StudentRow[]> {
   return all;
 }
 
-function computeCurrentEnrolledStudents(course: any, allStudents: StudentRow[]): StudentRow[] {
+function computeCurrentEnrolledBreakdown(course: any, allStudents: StudentRow[]) {
   const excludedSet = new Set<string>(
     Array.isArray(course.excluded_students) ? course.excluded_students.map(String) : []
   );
   const makeupSet = new Set<string>(
     Array.isArray(course.makeup_students) ? course.makeup_students.map(String) : []
   );
+  const createdIdsSet = new Set<string>(
+    Array.isArray(course.custom_week_names?.__roster_sync__?.created_student_ids)
+      ? course.custom_week_names.__roster_sync__.created_student_ids.map(String)
+      : []
+  );
 
-  const result: StudentRow[] = [];
+  const enrolled: StudentRow[] = [];
+  let regularCount = 0;
+  let makeupCount = 0;
+  let newCount = 0;
+
   for (const st of allStudents) {
     if (excludedSet.has(st.id)) continue;
-    if (makeupSet.has(st.id) || makeupSet.has(st.student_code)) {
-      result.push(st);
+
+    const isExplicitMakeup = makeupSet.has(st.id) || makeupSet.has(st.student_code);
+    if (isExplicitMakeup) {
+      enrolled.push(st);
+      if (
+        st.academic_year === ISOLATED_ACADEMIC_YEAR ||
+        isPendingStudentCode(st.student_code) ||
+        createdIdsSet.has(st.id)
+      ) {
+        newCount++;
+      } else {
+        makeupCount++;
+      }
       continue;
     }
-    if (isNaturallyInCourse(course, st)) {
-      result.push(st);
+
+    if (st.is_active !== false && isNaturallyInCourse(course, st)) {
+      enrolled.push(st);
+      regularCount++;
     }
   }
-  return result;
+
+  return {
+    enrolled,
+    currentCount: enrolled.length,
+    regularCount,
+    makeupCount,
+    newCount,
+  };
 }
 
 function matchIncomingRows(
@@ -117,7 +145,10 @@ function matchIncomingRows(
   allStudents: StudentRow[],
   rawRows: IncomingRosterRow[]
 ) {
-  const naturalStudents = allStudents.filter((st) => isNaturallyInCourse(course, st));
+  // فقط الطلاب النشطون في نفس الفرقة والسكاشن هم الطلاب الطبيعيون للمقرر
+  const naturalStudents = allStudents.filter(
+    (st) => st.is_active !== false && isNaturallyInCourse(course, st)
+  );
   const naturalIdSet = new Set(naturalStudents.map((s) => s.id));
 
   const yearVariants = new Set(
@@ -171,7 +202,7 @@ function matchIncomingRows(
   const seenRowKeys = new Set<string>();
   const cleanRows: IncomingRosterRow[] = [];
   for (const r of rawRows) {
-    const name = String(r.full_name || "").replace(/\s+/g, " ").trim();
+    const name = cleanExcelStudentName(String(r.full_name || ""));
     if (!isValidStudentHumanName(name)) continue;
     const code = String(r.student_code || "").trim();
     const section = normalizeSectionValue(r.section);
@@ -259,8 +290,10 @@ function matchIncomingRows(
 
     if (found) {
       usedStudentIds.add(found.id);
+      // طالب من فرقة أخرى أو طالب غير نشط (باقي/متخلف عن فرقته) يُعامل كـ «تخلفات» داخل هذا المقرر فقط
       const isOtherYear =
-        !yearVariants.has(normalizeArabicSimple(found.academic_year)) &&
+        (found.is_active === false ||
+          !yearVariants.has(normalizeArabicSimple(found.academic_year))) &&
         normalizeArabicSimple(found.academic_year) !== normalizeArabicSimple(ISOLATED_ACADEMIC_YEAR);
       matchedStudents.push({
         student: found,
@@ -332,15 +365,18 @@ export async function POST(request: Request) {
       );
     }
 
-    // 1. INFO: return current enrolled count + last sync metadata
+    // 1. INFO: return current enrolled count breakdown (total, regular, makeup, new) + last sync metadata
     if (action === "info") {
-      const allStudents = await fetchAllActiveStudents();
-      const currentEnrolled = computeCurrentEnrolledStudents(course, allStudents);
+      const allStudents = await fetchAllStudents();
+      const breakdown = computeCurrentEnrolledBreakdown(course, allStudents);
       const lastSync = course.custom_week_names?.__roster_sync__ || null;
 
       return NextResponse.json({
         success: true,
-        currentCount: currentEnrolled.length,
+        currentCount: breakdown.currentCount,
+        regularCount: breakdown.regularCount,
+        makeupCount: breakdown.makeupCount,
+        newCount: breakdown.newCount,
         lastSync,
       });
     }
@@ -403,13 +439,16 @@ export async function POST(request: Request) {
         );
       }
 
-      const allStudents = await fetchAllActiveStudents();
-      const restoredCount = computeCurrentEnrolledStudents(updatedCourse, allStudents).length;
+      const allStudents = await fetchAllStudents();
+      const breakdown = computeCurrentEnrolledBreakdown(updatedCourse, allStudents);
 
       return NextResponse.json({
         success: true,
         course: updatedCourse,
-        currentCount: restoredCount,
+        currentCount: breakdown.currentCount,
+        regularCount: breakdown.regularCount,
+        makeupCount: breakdown.makeupCount,
+        newCount: breakdown.newCount,
         message: "تمت استعادة قائمة طلاب المقرر الأصلية بنجاح",
       });
     }
@@ -428,8 +467,8 @@ export async function POST(request: Request) {
       );
     }
 
-    const allStudents = await fetchAllActiveStudents();
-    const currentEnrolled = computeCurrentEnrolledStudents(course, allStudents);
+    const allStudents = await fetchAllStudents();
+    const currentBreakdown = computeCurrentEnrolledBreakdown(course, allStudents);
     const matchResult = matchIncomingRows(course, allStudents, rawRows);
 
     // 3. PREVIEW: show exact breakdown before linking
@@ -437,7 +476,7 @@ export async function POST(request: Request) {
       return NextResponse.json({
         success: true,
         preview: {
-          currentCount: currentEnrolled.length,
+          currentCount: currentBreakdown.currentCount,
           excelRowsCount: matchResult.cleanRowsCount,
           matchedInCourseCount: matchResult.matchedInNatural.length,
           matchedFromOutsideCount: matchResult.matchedFromOutside.length,
