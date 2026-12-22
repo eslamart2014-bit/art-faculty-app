@@ -1,10 +1,34 @@
 import { useState, useEffect } from "react";
 import { supabase } from "@/lib/core/supabase";
-import { Bell, BellOff, X } from "lucide-react";
+import { staffFetch } from "@/lib/auth/staffAuthFetch";
+import { Bell, BellOff, Loader2, Search, Trash2, X } from "lucide-react";
+
+interface PendingCodesMeta {
+  course_id: string;
+  course_name: string;
+  academic_year?: string;
+  student_ids: string[];
+  student_names?: string[];
+}
+
+function extractPendingCodesMeta(message: string): { cleanMessage: string; meta: PendingCodesMeta | null } {
+  const raw = String(message || "");
+  const match = raw.match(/<!--PENDING_CODES_META:([\s\S]*?)-->/);
+  if (!match) return { cleanMessage: raw, meta: null };
+  const cleanMessage = raw.replace(/<!--PENDING_CODES_META:[\s\S]*?-->/, "").trim();
+  try {
+    const parsed = JSON.parse(match[1]);
+    if (parsed && parsed.course_id && Array.isArray(parsed.student_ids) && parsed.student_ids.length > 0) {
+      return { cleanMessage, meta: parsed };
+    }
+  } catch {}
+  return { cleanMessage, meta: null };
+}
 
 export default function NotificationsModal({ isOpen, onClose, user }: { isOpen: boolean; onClose: () => void; user: any }) {
   const [notifications, setNotifications] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
+  const [processingNotifId, setProcessingNotifId] = useState<string | null>(null);
 
   useEffect(() => {
     if (isOpen && user) {
@@ -36,6 +60,49 @@ export default function NotificationsModal({ isOpen, onClose, user }: { isOpen: 
     if (confirm("هل أنت متأكد من حذف جميع الإشعارات؟")) {
       setNotifications([]);
       await supabase.from("notifications").delete().eq("user_id", user.id);
+    }
+  };
+
+  const handlePendingStudentAction = async (
+    notifId: string,
+    meta: PendingCodesMeta,
+    action: "verify_and_code" | "dismiss_and_delete"
+  ) => {
+    if (processingNotifId) return;
+    if (
+      action === "dismiss_and_delete" &&
+      !confirm("هل تريد رفض وحذف هذه الأسماء المؤقتة من المقرر؟")
+    ) {
+      return;
+    }
+
+    setProcessingNotifId(notifId);
+    try {
+      const res = await staffFetch("/api/admin/pending-students", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action,
+          course_id: meta.course_id,
+          notification_id: notifId,
+          student_ids: meta.student_ids,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.success) {
+        alert(data.message || "تعذر تنفيذ العملية");
+      } else {
+        if (action === "verify_and_code" && data.summaryText) {
+          alert(`✅ ${data.message}\n\n${data.summaryText}`);
+        } else {
+          alert(`✅ ${data.message}`);
+        }
+        await fetchNotifications();
+      }
+    } catch (err: any) {
+      alert(err?.message || "حدث خطأ غير متوقع");
+    } finally {
+      setProcessingNotifId(null);
     }
   };
 
@@ -117,26 +184,88 @@ export default function NotificationsModal({ isOpen, onClose, user }: { isOpen: 
               <span>لا توجد إشعارات حالياً</span>
             </div>
           ) : (
-            notifications.map((n) => (
-              <div
-                key={n.id}
-                style={{
-                  background: n.is_read ? "var(--bg-deep)" : "rgba(16, 185, 129, 0.08)",
-                  padding: "12px 16px",
-                  borderRadius: "8px",
-                  border: "1px solid var(--border)",
-                  borderRight: n.is_read ? "1px solid var(--border)" : "3px solid var(--success)",
-                }}
-              >
-                <h4 style={{ margin: "0 0 4px 0", color: n.is_read ? "var(--text-secondary)" : "var(--success-ink)", fontSize: "14px", fontWeight: 600 }}>
-                  {n.title}
-                </h4>
-                <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: "13px", lineHeight: 1.5 }}>{n.message}</p>
-                <div className="tabular-nums" style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "8px", textAlign: "left" }}>
-                  {new Date(n.created_at).toLocaleString("ar-EG", { dateStyle: "short", timeStyle: "short" })}
+            notifications.map((n) => {
+              const { cleanMessage, meta } = extractPendingCodesMeta(n.message);
+              const isBusy = processingNotifId === n.id;
+
+              return (
+                <div
+                  key={n.id}
+                  style={{
+                    background: n.is_read ? "var(--bg-deep)" : "rgba(16, 185, 129, 0.08)",
+                    padding: "12px 16px",
+                    borderRadius: "8px",
+                    border: "1px solid var(--border)",
+                    borderRight: n.is_read ? "1px solid var(--border)" : "3px solid var(--success)",
+                  }}
+                >
+                  <h4 style={{ margin: "0 0 4px 0", color: n.is_read ? "var(--text-secondary)" : "var(--success-ink)", fontSize: "14px", fontWeight: 600 }}>
+                    {n.title}
+                  </h4>
+                  <p style={{ margin: 0, color: "var(--text-secondary)", fontSize: "13px", lineHeight: 1.55, whiteSpace: "pre-line" }}>
+                    {cleanMessage}
+                  </p>
+
+                  {meta && (
+                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: "8px", marginTop: "10px" }}>
+                      <button
+                        type="button"
+                        disabled={Boolean(processingNotifId)}
+                        onClick={() => handlePendingStudentAction(n.id, meta, "verify_and_code")}
+                        style={{
+                          background: "var(--primary)",
+                          color: "#ffffff",
+                          border: "none",
+                          borderRadius: "8px",
+                          padding: "8px 10px",
+                          fontSize: "12px",
+                          fontWeight: 600,
+                          cursor: processingNotifId ? "not-allowed" : "pointer",
+                          opacity: processingNotifId ? 0.65 : 1,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: "5px",
+                          margin: 0,
+                        }}
+                      >
+                        {isBusy ? <Loader2 size={13} className="animate-spin" /> : <Search size={13} />}
+                        <span>{isBusy ? "جاري الفحص..." : "بحث شامل وتكويد"}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={Boolean(processingNotifId)}
+                        onClick={() => handlePendingStudentAction(n.id, meta, "dismiss_and_delete")}
+                        style={{
+                          background: "rgba(239, 68, 68, 0.12)",
+                          color: "var(--error-ink)",
+                          border: "1px solid rgba(239, 68, 68, 0.35)",
+                          borderRadius: "8px",
+                          padding: "8px 10px",
+                          fontSize: "12px",
+                          fontWeight: 600,
+                          cursor: processingNotifId ? "not-allowed" : "pointer",
+                          opacity: processingNotifId ? 0.65 : 1,
+                          display: "inline-flex",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: "5px",
+                          margin: 0,
+                        }}
+                      >
+                        <Trash2 size={13} />
+                        <span>رفض وحذف</span>
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="tabular-nums" style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "8px", textAlign: "left" }}>
+                    {new Date(n.created_at).toLocaleString("ar-EG", { dateStyle: "short", timeStyle: "short" })}
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>

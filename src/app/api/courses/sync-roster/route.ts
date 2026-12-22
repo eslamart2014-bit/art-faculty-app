@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
 import { requireStaff } from "@/lib/auth/serverAuth";
 import { canonicalizeArabicName } from "@/lib/courses/controlSheetEngine";
+import { isPendingStudentCode, isValidStudentHumanName } from "@/lib/courses/studentNameValidator";
 import { formatStudentCode, getAcademicYearVariants } from "@/lib/students/codeHelper";
 
 export const dynamic = "force-dynamic";
@@ -166,12 +167,12 @@ function matchIncomingRows(
     }
   }
 
-  // Deduplicate incoming rows cleanly
+  // Deduplicate incoming rows cleanly — ONLY accept valid human Arabic student names!
   const seenRowKeys = new Set<string>();
   const cleanRows: IncomingRosterRow[] = [];
   for (const r of rawRows) {
     const name = String(r.full_name || "").replace(/\s+/g, " ").trim();
-    if (!name || name.length < 2) continue;
+    if (!isValidStudentHumanName(name)) continue;
     const code = String(r.student_code || "").trim();
     const section = normalizeSectionValue(r.section);
     const { canonicalFull: canonical } = canonicalizeArabicName(name);
@@ -361,6 +362,26 @@ export async function POST(request: Request) {
           ? backup.student_section_overrides
           : {};
 
+      // Clean up any temporary uncoded/isolated students created by that sync
+      const createdIds: string[] = Array.isArray(syncMeta?.created_student_ids)
+        ? syncMeta.created_student_ids.map(String)
+        : [];
+      if (createdIds.length > 0) {
+        const { data: tempRows } = await supabaseAdmin
+          .from("students")
+          .select("id, student_code, academic_year")
+          .in("id", createdIds);
+        const safeToDeleteIds = (tempRows || [])
+          .filter(
+            (r: any) =>
+              r.academic_year === ISOLATED_ACADEMIC_YEAR || isPendingStudentCode(r.student_code)
+          )
+          .map((r: any) => r.id);
+        if (safeToDeleteIds.length > 0) {
+          await supabaseAdmin.from("students").delete().in("id", safeToDeleteIds);
+        }
+      }
+
       delete customNames.__roster_sync__;
 
       const { data: updatedCourse, error: updErr } = await supabaseAdmin
@@ -451,21 +472,11 @@ export async function POST(request: Request) {
 
       const courseTag = courseId.replace(/-/g, "").slice(0, 4).toUpperCase();
       let seq = 1;
-      const allocateUniqueCode = (preferred?: string): string => {
-        if (preferred) {
-          const formatted = formatStudentCode(preferred);
-          if (formatted && !existingCodes.has(formatted)) {
-            existingCodes.add(formatted);
-            return formatted;
-          }
-          const rawTrim = preferred.trim().slice(0, 30);
-          if (rawTrim && !existingCodes.has(rawTrim)) {
-            existingCodes.add(rawTrim);
-            return rawTrim;
-          }
-        }
+      // الطلاب الجدد يُضافون بدون كود رسمي (PENDING) حتى يراجعهم الأدمن ويكودهم برقم من 4 أرقام
+      const allocatePendingPlaceholder = (): string => {
+        const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
         while (true) {
-          const candidate = `C${courseTag}-${String(seq).padStart(3, "0")}`;
+          const candidate = `PENDING-${courseTag}${rand}${String(seq).padStart(2, "0")}`;
           seq++;
           if (!existingCodes.has(candidate)) {
             existingCodes.add(candidate);
@@ -483,7 +494,7 @@ export async function POST(request: Request) {
       if (matchResult.toCreate.length > 0) {
         const rowsToInsert = matchResult.toCreate.map((r) => ({
           full_name: r.full_name.slice(0, 180),
-          student_code: allocateUniqueCode(r.student_code),
+          student_code: allocatePendingPlaceholder(),
           academic_year: ISOLATED_ACADEMIC_YEAR,
           section: r.section || defaultSection,
           is_active: true,
@@ -570,6 +581,44 @@ export async function POST(request: Request) {
           { success: false, message: updateErr.message || "تعذر حفظ قائمة طلاب المقرر" },
           { status: 500 }
         );
+      }
+
+      // إرسال إشعار فوري للأدمن إذا تم إضافة أسماء طلاب جديدة بدون كود
+      if (createdStudents.length > 0) {
+        try {
+          const { data: adminProfiles } = await supabaseAdmin
+            .from("profiles")
+            .select("id")
+            .eq("role", "مدير");
+
+          const namesList = createdStudents.map((s) => s.full_name);
+          const namesPreview = namesList.slice(0, 8).map((n) => `• ${n}`).join("\n");
+          const moreNote =
+            namesList.length > 8 ? `\n(+${namesList.length - 8} أسماء أخرى)` : "";
+
+          const metaPayload = JSON.stringify({
+            course_id: courseId,
+            course_name: course.name,
+            academic_year: course.academic_year,
+            student_ids: createdStudents.map((s) => s.id),
+            student_names: namesList,
+          });
+
+          const notifMessage =
+            `تم رصد ${createdStudents.length} ${createdStudents.length === 1 ? "اسم جديد بدون كود" : "أسماء جديدة بدون كود"} عند تحديث قائمة طلاب مقرر "${course.name}" (الفرقة ${course.academic_year}) وتحتاج إلى مراجعة وتكويد:\n${namesPreview}${moreNote}\n<!--PENDING_CODES_META:${metaPayload}-->`;
+
+          if (adminProfiles && adminProfiles.length > 0) {
+            const notifRows = adminProfiles.map((adm: any) => ({
+              user_id: adm.id,
+              title: "أسماء طلاب جديدة تحتاج إلى تكويد",
+              message: notifMessage,
+              is_read: false,
+            }));
+            await supabaseAdmin.from("notifications").insert(notifRows);
+          }
+        } catch (notifErr) {
+          console.error("Failed to send admin pending-code notification:", notifErr);
+        }
       }
 
       return NextResponse.json({

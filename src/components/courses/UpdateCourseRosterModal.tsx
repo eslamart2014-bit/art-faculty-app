@@ -22,6 +22,7 @@ import {
   type ParsedControlWorkbook,
   type ParsedSheetColumn,
 } from "@/lib/courses/controlSheetEngine";
+import { isValidStudentHumanName } from "@/lib/courses/studentNameValidator";
 
 interface UpdateCourseRosterModalProps {
   isOpen: boolean;
@@ -62,22 +63,7 @@ function detectLikelySectionColumn(columns: ParsedSheetColumn[]): number | null 
 }
 
 function isLikelyNonStudentName(raw: string): boolean {
-  const s = raw.trim();
-  if (!s || s.length < 2) return true;
-  if (/^\d+$/.test(s)) return true;
-  const lowered = s.toLowerCase();
-  const skipWords = [
-    "الاجمالي",
-    "الإجمالي",
-    "المجموع",
-    "توقيع",
-    "عميد",
-    "رئيس القسم",
-    "اسم الطالب",
-    "الاسم",
-    "ملاحظات",
-  ];
-  return skipWords.some((w) => lowered === w || lowered.startsWith(w + " "));
+  return !isValidStudentHumanName(raw);
 }
 
 export default function UpdateCourseRosterModal({
@@ -334,7 +320,7 @@ export default function UpdateCourseRosterModal({
       setSuccessMsg(
         `✅ تم ربط قائمة طلاب المقرر بنجاح! الإجمالي الحالي: ${summary.finalCount ?? extractedRows.length} طالب` +
           (summary.makeupCount ? ` • ${summary.makeupCount} طالب تخلفات (من فرق أخرى)` : "") +
-          (summary.createdCount ? ` • ${summary.createdCount} طالب جديد لهذا المقرر فقط` : "") +
+          (summary.createdCount ? ` • ${summary.createdCount} اسم جديد بدون كود (تم إرسال إشعار للأدمن للتكويد)` : "") +
           (summary.excludedCount ? ` • استبعاد ${summary.excludedCount} من هذا المقرر فقط` : "")
       );
       setWorkbook(null);
@@ -815,7 +801,7 @@ export default function UpdateCourseRosterModal({
                   )}
                   {preview.toCreateSample.length > 0 && (
                     <div style={{ fontSize: "11px", color: "var(--text-muted)", borderTop: "1px solid var(--border)", paddingTop: "6px" }}>
-                      أسماء غير موجودة بالنظام ستُنشأ لهذا المقرر فقط: {preview.toCreateSample.slice(0, 4).join("، ")}
+                      أسماء جديدة ستُضاف بدون كود ويُرسل إشعار للأدمن لتكويدها: {preview.toCreateSample.slice(0, 4).join("، ")}
                       {preview.toCreateCount > 4 ? ` (+${preview.toCreateCount - 4} آخرين)` : ""}
                     </div>
                   )}
