@@ -490,9 +490,9 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
       .trim()
       .toLowerCase();
 
-  // تحميل قائمة طلاب هذا المقرر فقط مرة واحدة للبحث الفوري بالاسم في شاشة التقييم
+  // تحميل قائمة طلاب هذا المقرر فقط مرة واحدة للبحث الفوري بالاسم في شاشة التقييم والماسح
   useEffect(() => {
-    if (!course?.id || view !== "MANUAL") return;
+    if (!course?.id || (view !== "CAMERA" && view !== "MANUAL")) return;
     let cancelled = false;
     const loadCourseRosterForSearch = async () => {
       try {
@@ -912,7 +912,9 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
   const handleSelectProject = (proj: Project) => {
     if (longPressTriggered.current) return;
     setSelectedProject(proj);
-    setView('EVAL_MENU');
+    setScannedStudents([]);
+    setActiveScannedStudent(null);
+    setView('CAMERA');
   };
 
   // --- PROJECT STATS MODAL & PDF EXPORT ---
@@ -1220,7 +1222,98 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
     }
     setScannedStudents([]);
     setActiveScannedStudent(null);
-    setView('EVAL_MENU');
+    setView('PROJECTS');
+  };
+
+  const openScannerGradingForStudent = async (student: any) => {
+    const attCount = await getAttendanceCount(student.id);
+
+    let { data: ex }: { data: any } = await supabase.from("evaluations")
+      .select("id, score, photo_url, created_at").eq("course_id", course.id).eq("student_id", student.id).eq("project_name", selectedProject?.name).maybeSingle();
+
+    // فحص تسليمات بوابة الطلاب لجلب الصور ومراحل العمل (عبر student_submissions_lite)
+    const { data: sub } = await supabase.from("student_submissions_lite")
+      .select("images, created_at, score")
+      .eq("course_id", course.id)
+      .eq("student_code", student.student_code)
+      .eq("project_name", selectedProject?.name)
+      .maybeSingle();
+
+    const subImages = Array.isArray(sub?.images) ? sub.images : [];
+    const primaryUrl = ex?.photo_url || subImages[0]?.url || (typeof subImages[0] === 'string' ? subImages[0] : null);
+    const subNumericScore = (sub && sub.score !== null && sub.score !== undefined && !isNaN(Number(sub.score))) ? Number(sub.score) : null;
+    const evNumericScore = (ex && ex.score !== null && ex.score !== undefined && !isNaN(Number(ex.score))) ? Number(ex.score) : null;
+    const mergedNumericScore = evNumericScore !== null
+      ? (evNumericScore > 0 || subNumericScore === null ? evNumericScore : subNumericScore)
+      : subNumericScore;
+
+    if (primaryUrl) {
+      if (!ex) {
+        ex = { id: null, score: mergedNumericScore, photo_url: primaryUrl, created_at: sub?.created_at, images: subImages };
+      } else {
+        ex.score = mergedNumericScore;
+        ex.photo_url = primaryUrl;
+        ex.images = subImages.length > 0 ? subImages : (ex.photo_url ? [{ url: ex.photo_url }] : []);
+      }
+    } else if (ex) {
+      ex.score = mergedNumericScore;
+    }
+
+    const existingScore = mergedNumericScore;
+    const isAlreadyEvaluated = existingScore !== null;
+
+    const studentWithData = {
+      student,
+      attCount,
+      score: existingScore,
+      evalRecord: ex,
+      isExisting: isAlreadyEvaluated
+    };
+
+    if (isAlreadyEvaluated) {
+      playScanAlreadyEvaluatedSound();
+      if (typeof navigator !== 'undefined' && navigator.vibrate) navigator.vibrate([120, 60, 120]);
+      setScannerStatus('success');
+      setScannerStatusText(`تم تقييم الطالب مسبقاً (${existingScore} من ${selectedProject?.max_score})`);
+    } else {
+      setScannerStatus('success');
+      setScannerStatusText(`تم الرصد: ${student.full_name}`);
+      vibrateSuccess();
+    }
+
+    setTimeout(() => {
+      setScannerStatus('idle');
+      setScannerStatusText("");
+      isProcessingScanRef.current = false;
+
+      if (isAlreadyEvaluated) {
+        setActiveScannedStudent(studentWithData);
+        setCameraScoreInput(existingScore.toString());
+        setTimeout(() => document.getElementById("cameraGradeInput")?.focus(), 150);
+      } else if (!ex?.photo_url) {
+        setNoPhotoWarning({
+          student,
+          attCount,
+          ex,
+          mode: 'CAMERA',
+          studentWithData
+        });
+      } else {
+        setActiveScannedStudent(studentWithData);
+        setCameraScoreInput("");
+        setTimeout(() => document.getElementById("cameraGradeInput")?.focus(), 150);
+      }
+    }, 450);
+  };
+
+  const handleScannerSelectStudent = async (student: any) => {
+    if (!student || activeScannedStudent || isProcessingScanRef.current || scannerStatus !== 'idle') return;
+    isProcessingScanRef.current = true;
+    try {
+      await openScannerGradingForStudent(student);
+    } catch (e) {
+      isProcessingScanRef.current = false;
+    }
   };
 
   const handleScannerScan = async (codeResult: string) => {
@@ -2487,6 +2580,8 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
               <div style={{ background: "var(--bg-deep)", borderRadius: "12px", border: "1px solid var(--border)", position: "relative", padding: "8px", flexShrink: 0, marginBottom: "8px" }}>
                 <QRScanner
                   onScan={(result) => { if (result) handleScannerScan(result); }}
+                  onSelectStudent={handleScannerSelectStudent}
+                  searchableStudents={courseSearchStudents}
                   isBusy={isProcessingScanRef.current || !!activeScannedStudent || scannerStatus !== 'idle'}
                   status={scannerStatus}
                   statusText={scannerStatusText}

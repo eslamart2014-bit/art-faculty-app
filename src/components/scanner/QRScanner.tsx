@@ -25,6 +25,19 @@ export interface QRScannerProps {
   cooldownMs?: number;
   height?: string | number;
   compact?: boolean;
+  searchableStudents?: any[];
+  onSelectStudent?: (student: any) => void;
+}
+
+function normalizeQRSearchArabic(str: string = ""): string {
+  return String(str || "")
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
 }
 
 export default function QRScanner({
@@ -36,7 +49,9 @@ export default function QRScanner({
   title,
   cooldownMs = 2500,
   height = "320px",
-  compact = false
+  compact = false,
+  searchableStudents,
+  onSelectStudent
 }: QRScannerProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const scannerRef = useRef<Html5Qrcode | null>(null);
@@ -63,6 +78,40 @@ export default function QRScanner({
 
   // Manual input state
   const [manualCode, setManualCode] = useState("");
+  const [nameSearchMode, setNameSearchMode] = useState(false);
+  const [showSuggestions, setShowSuggestions] = useState(false);
+
+  const hasNameSearchSupport = Boolean(onSelectStudent || (searchableStudents && searchableStudents.length > 0));
+
+  const nameSuggestions = (() => {
+    if (!searchableStudents || searchableStudents.length === 0) return [];
+    const raw = manualCode.trim();
+    if (!raw || raw.startsWith("#")) return [];
+    if (!/[\u0600-\u06FFa-zA-Z]/.test(raw) || raw.length < 2) return [];
+
+    const normQ = normalizeQRSearchArabic(raw);
+    const tokens = normQ.split(" ").filter(Boolean);
+    const compactQ = normQ.replace(/\s+/g, "");
+
+    const matched = searchableStudents.filter((st) => {
+      const normName = normalizeQRSearchArabic(st.full_name || "");
+      const compactName = normName.replace(/\s+/g, "");
+      if (tokens.every((t) => normName.includes(t))) return true;
+      if (compactQ.length >= 2 && compactName.includes(compactQ)) return true;
+      return false;
+    });
+
+    matched.sort((a, b) => {
+      const aNorm = normalizeQRSearchArabic(a.full_name || "");
+      const bNorm = normalizeQRSearchArabic(b.full_name || "");
+      const aStarts = aNorm.startsWith(normQ) ? 0 : 1;
+      const bStarts = bNorm.startsWith(normQ) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return aNorm.localeCompare(bNorm, "ar");
+    });
+
+    return matched.slice(0, 10);
+  })();
 
   // Determine current active status
   const currentStatus = parentStatus || internalStatus;
@@ -101,16 +150,62 @@ export default function QRScanner({
     }, 700);
   }, [cooldownMs]);
 
-  // Submit manual code — treated exactly as a QR scan result
-  const handleManualSubmit = () => {
-    const code = manualCode.trim();
-    if (!code) return;
+  const handleSelectSuggestedStudent = (student: any) => {
     setManualCode("");
-    // Force-release lock so manual entry always works even mid-cooldown
+    setShowSuggestions(false);
     isLockedRef.current = false;
     lastScannedRef.current = { code: "", time: 0 };
-    handleDecoded(code);
+    if (onSelectStudent) {
+      onSelectStudent(student);
+    } else if (student?.student_code) {
+      handleDecoded(String(student.student_code));
+    }
+  };
+
+  // Submit manual code or name — flexible in both numeric and name modes!
+  const handleManualSubmit = () => {
+    const raw = manualCode.trim();
+    if (!raw) return;
+
+    // إذا كان الإدخال يحتوي على حروف (وليس كود سري #...#) نبحث بالاسم في نطاق المقرر
+    if (/[\u0600-\u06FFa-zA-Z]/.test(raw) && !raw.startsWith("#") && searchableStudents && searchableStudents.length > 0) {
+      if (nameSuggestions.length === 1) {
+        handleSelectSuggestedStudent(nameSuggestions[0]);
+        return;
+      }
+      if (nameSuggestions.length > 1) {
+        setShowSuggestions(true);
+        return;
+      }
+      setInternalStatus("error");
+      setInternalStatusText("لم يتم العثور على طالب بهذا الاسم في المقرر");
+      setTimeout(() => {
+        setInternalStatus("idle");
+        setInternalStatusText("");
+      }, 1800);
+      return;
+    }
+
+    // إدخال رقمي / كود (يعمل دائماً حتى لو كان وضع "اسم" مفعلاً!)
+    setManualCode("");
+    setShowSuggestions(false);
+    isLockedRef.current = false;
+    lastScannedRef.current = { code: "", time: 0 };
+    handleDecoded(raw);
     if (manualInputRef.current) manualInputRef.current.focus();
+  };
+
+  const toggleNameSearchMode = () => {
+    setNameSearchMode((prev) => {
+      const next = !prev;
+      setTimeout(() => {
+        if (manualInputRef.current) {
+          manualInputRef.current.blur();
+          setTimeout(() => manualInputRef.current?.focus(), 40);
+        }
+      }, 10);
+      return next;
+    });
   };
 
   const handleManualKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
@@ -456,71 +551,185 @@ export default function QRScanner({
         )}
       </div>
 
-      {/* ── Manual Code Entry ── */}
-      <div
-        style={{
-          display: "flex",
-          gap: "8px",
-          alignItems: "center",
-          background: "var(--surface)",
-          border: "1px solid var(--border-light)",
-          borderRadius: "12px",
-          padding: "8px 12px",
-          direction: "rtl",
-          boxSizing: "border-box",
-          width: "100%"
-        }}
-      >
-        <input
-          ref={manualInputRef}
-          type="text"
-          inputMode="numeric"
-          className="tabular-nums"
-          value={manualCode}
-          onChange={e => setManualCode(e.target.value)}
-          onKeyDown={handleManualKeyDown}
-          placeholder="أدخل كود الطالب يدوياً ثم اضغط بحث..."
-          disabled={isBusy}
-          style={{
-            flex: 1,
-            border: "none",
-            outline: "none",
-            background: "transparent",
-            fontSize: "14px",
-            fontWeight: 500,
-            color: "var(--text-primary)",
-            direction: "rtl",
-            textAlign: "right",
-            minWidth: 0
-          }}
-        />
-        <button
-          type="button"
-          onClick={handleManualSubmit}
-          disabled={isBusy || !manualCode.trim()}
-          title="بحث عن الطالب بالكود"
+      {/* ── Manual Code / Name Entry ── */}
+      <div style={{ position: "relative", width: "100%" }}>
+        <div
           style={{
             display: "flex",
+            gap: "6px",
             alignItems: "center",
-            gap: "5px",
-            padding: "7px 16px",
-            borderRadius: "8px",
-            background: isBusy || !manualCode.trim()
-              ? "rgba(148, 163, 184, 0.2)"
-              : "var(--primary)",
-            border: "none",
-            color: isBusy || !manualCode.trim() ? "#64748b" : "#fff",
-            fontSize: "13px",
-            fontWeight: 600,
-            cursor: isBusy || !manualCode.trim() ? "not-allowed" : "pointer",
-            transition: "background-color 0.2s",
-            whiteSpace: "nowrap",
-            flexShrink: 0
+            background: "var(--surface)",
+            border: "1px solid var(--border-light)",
+            borderRadius: "12px",
+            padding: "7px 10px",
+            direction: "rtl",
+            boxSizing: "border-box",
+            width: "100%"
           }}
         >
-          <Search size={15} />
-          <span>بحث</span>
-        </button>
+          <input
+            ref={manualInputRef}
+            type="text"
+            inputMode={nameSearchMode ? "text" : "numeric"}
+            className="tabular-nums"
+            value={manualCode}
+            onFocus={() => setShowSuggestions(true)}
+            onChange={e => {
+              setManualCode(e.target.value);
+              setShowSuggestions(true);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setShowSuggestions(false);
+              else handleManualKeyDown(e);
+            }}
+            placeholder={
+              nameSearchMode
+                ? "اكتب حروف من اسم الطالب أو الكود..."
+                : "أدخل كود الطالب يدوياً ثم اضغط بحث..."
+            }
+            disabled={isBusy}
+            style={{
+              flex: 1,
+              border: "none",
+              outline: "none",
+              background: "transparent",
+              fontSize: "14px",
+              fontWeight: 500,
+              color: "var(--text-primary)",
+              direction: "rtl",
+              textAlign: "right",
+              minWidth: 0
+            }}
+          />
+
+          {hasNameSearchSupport && (
+            <button
+              type="button"
+              onClick={toggleNameSearchMode}
+              disabled={isBusy}
+              title={nameSearchMode ? "التبديل للوحة الأرقام (الكود)" : "التبديل للوحة المفاتيح الكاملة للبحث بالاسم"}
+              style={{
+                padding: "6px 10px",
+                borderRadius: "8px",
+                background: nameSearchMode
+                  ? "rgba(56, 189, 248, 0.22)"
+                  : "var(--bg-deep)",
+                border: nameSearchMode
+                  ? "1px solid var(--accent-ink)"
+                  : "1px solid var(--border-light)",
+                color: nameSearchMode ? "var(--accent-ink)" : "var(--text-secondary)",
+                fontSize: "12px",
+                fontWeight: 700,
+                cursor: isBusy ? "not-allowed" : "pointer",
+                whiteSpace: "nowrap",
+                flexShrink: 0,
+                margin: 0,
+                width: "auto",
+              }}
+            >
+              اسم
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={handleManualSubmit}
+            disabled={isBusy || !manualCode.trim()}
+            title="بحث عن الطالب"
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: "5px",
+              padding: "7px 14px",
+              borderRadius: "8px",
+              background: isBusy || !manualCode.trim()
+                ? "rgba(148, 163, 184, 0.2)"
+                : "var(--primary)",
+              border: "none",
+              color: isBusy || !manualCode.trim() ? "#64748b" : "#fff",
+              fontSize: "13px",
+              fontWeight: 600,
+              cursor: isBusy || !manualCode.trim() ? "not-allowed" : "pointer",
+              transition: "background-color 0.2s",
+              whiteSpace: "nowrap",
+              flexShrink: 0,
+              margin: 0,
+              width: "auto",
+            }}
+          >
+            <Search size={15} />
+            <span>بحث</span>
+          </button>
+        </div>
+
+        {/* ── Live Course-Scoped Name Suggestions Dropdown ── */}
+        {showSuggestions && nameSuggestions.length > 0 && (
+          <div
+            style={{
+              position: "absolute",
+              top: "calc(100% + 6px)",
+              left: 0,
+              right: 0,
+              background: "var(--surface)",
+              border: "1px solid var(--border-light)",
+              borderRadius: "10px",
+              boxShadow: "0 10px 26px rgba(0, 0, 0, 0.38)",
+              maxHeight: "230px",
+              overflowY: "auto",
+              zIndex: 80,
+              direction: "rtl",
+            }}
+          >
+            <div style={{ padding: "6px 12px", fontSize: "11px", color: "var(--text-muted)", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span>اقتراحات من طلاب المقرر ({nameSuggestions.length})</span>
+              <button
+                type="button"
+                onClick={() => setShowSuggestions(false)}
+                style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", padding: 0, margin: 0, width: "auto", fontSize: "11px" }}
+              >
+                إخفاء
+              </button>
+            </div>
+            {nameSuggestions.map((st) => {
+              const isPending = String(st.student_code || "").toUpperCase().startsWith("PENDING-");
+              const isMakeupRow = st.isMakeup || st.section === "تخلفات";
+              return (
+                <div
+                  key={st.id}
+                  onClick={() => handleSelectSuggestedStudent(st)}
+                  style={{
+                    padding: "9px 12px",
+                    borderBottom: "1px solid var(--border)",
+                    cursor: "pointer",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                    gap: "8px",
+                  }}
+                  onMouseOver={(e) => (e.currentTarget.style.background = "var(--surface-hover)")}
+                  onMouseOut={(e) => (e.currentTarget.style.background = "transparent")}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--text)", display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                      <span>{st.full_name}</span>
+                      {isMakeupRow && (
+                        <span style={{ background: "rgba(244, 63, 94, 0.14)", color: "#fda4af", border: "1px solid rgba(244, 63, 94, 0.3)", fontSize: "10px", padding: "1px 5px", borderRadius: "4px", fontWeight: 500 }}>
+                          تخلفات
+                        </span>
+                      )}
+                    </div>
+                    <div className="tabular-nums" style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
+                      {isPending ? "بدون كود" : `كود: ${st.student_code}`} • سكشن: {st.section || "عام"}
+                    </div>
+                  </div>
+                  <span style={{ fontSize: "11px", color: "var(--accent-ink)", fontWeight: 600, whiteSpace: "nowrap" }}>
+                    تقييم ←
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );
