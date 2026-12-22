@@ -477,6 +477,121 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
   const [savingManual, setSavingManual] = useState(false);
   const [searchingManual, setSearchingManual] = useState(false);
   const [noPhotoWarning, setNoPhotoWarning] = useState<any>(null);
+  const [courseSearchStudents, setCourseSearchStudents] = useState<any[]>([]);
+  const [showManualSuggestions, setShowManualSuggestions] = useState(false);
+
+  const normalizeSearchArabic = (str: string = "") =>
+    String(str || "")
+      .replace(/[أإآ]/g, "ا")
+      .replace(/ة/g, "ه")
+      .replace(/ى/g, "ي")
+      .replace(/[\u064B-\u065F\u0670\u0640]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+
+  // تحميل قائمة طلاب هذا المقرر فقط مرة واحدة للبحث الفوري بالاسم في شاشة التقييم
+  useEffect(() => {
+    if (!course?.id || view !== "MANUAL") return;
+    let cancelled = false;
+    const loadCourseRosterForSearch = async () => {
+      try {
+        const excluded = new Set<string>(
+          Array.isArray(course.excluded_students) ? course.excluded_students.map(String) : []
+        );
+        const makeupIds: string[] = Array.isArray(course.makeup_students)
+          ? course.makeup_students.map(String)
+          : [];
+        const makeupSet = new Set<string>(makeupIds);
+
+        const [yearRows, makeupRes] = await Promise.all([
+          fetchAllSupabaseRows((from, to) =>
+            supabase
+              .from("students")
+              .select("id, full_name, student_code, academic_year, section, is_active")
+              .eq("academic_year", course.academic_year)
+              .eq("is_active", true)
+              .range(from, to)
+          ),
+          makeupIds.length > 0
+            ? supabase
+                .from("students")
+                .select("id, full_name, student_code, academic_year, section, is_active")
+                .in("id", makeupIds)
+            : Promise.resolve({ data: [] }),
+        ]);
+
+        if (cancelled) return;
+
+        const map = new Map<string, any>();
+        const allowedSections =
+          course.course_type !== "lectures" &&
+          Array.isArray(course.sections) &&
+          course.sections.length > 0
+            ? course.sections.map((s: any) => String(s).trim())
+            : null;
+
+        (yearRows || []).forEach((s: any) => {
+          if (excluded.has(s.id) || s.is_active === false) return;
+          const overrideSec = course.student_section_overrides?.[s.id];
+          const effSec = String(overrideSec || s.section || "").trim();
+          if (allowedSections && !allowedSections.includes(effSec)) return;
+          map.set(s.id, { ...s, section: effSec || s.section, isMakeup: false });
+        });
+
+        ((makeupRes as any)?.data || []).forEach((m: any) => {
+          if (excluded.has(m.id)) return;
+          const overrideSec = course.student_section_overrides?.[m.id];
+          map.set(m.id, {
+            ...m,
+            section: overrideSec || "تخلفات",
+            isMakeup: makeupSet.has(m.id),
+          });
+        });
+
+        const sorted = Array.from(map.values()).sort((a, b) =>
+          String(a.full_name || "").localeCompare(String(b.full_name || ""), "ar")
+        );
+        setCourseSearchStudents(sorted);
+      } catch (e) {
+        console.error("Failed loading course roster for search:", e);
+      }
+    };
+    loadCourseRosterForSearch();
+    return () => {
+      cancelled = true;
+    };
+  }, [course?.id, course?.excluded_students, course?.makeup_students, course?.sections, view]);
+
+  const manualNameSuggestions = (() => {
+    const raw = searchInput.trim();
+    if (!raw || raw.startsWith("#")) return [];
+    const hasLetters = /[\u0600-\u06FFa-zA-Z]/.test(raw);
+    if (!hasLetters || raw.length < 2) return [];
+
+    const normQ = normalizeSearchArabic(raw);
+    const tokens = normQ.split(" ").filter(Boolean);
+    const compactQ = normQ.replace(/\s+/g, "");
+
+    const matched = courseSearchStudents.filter((st) => {
+      const normName = normalizeSearchArabic(st.full_name || "");
+      const compactName = normName.replace(/\s+/g, "");
+      if (tokens.every((t) => normName.includes(t))) return true;
+      if (compactQ.length >= 2 && compactName.includes(compactQ)) return true;
+      return false;
+    });
+
+    matched.sort((a, b) => {
+      const aNorm = normalizeSearchArabic(a.full_name || "");
+      const bNorm = normalizeSearchArabic(b.full_name || "");
+      const aStarts = aNorm.startsWith(normQ) ? 0 : 1;
+      const bStarts = bNorm.startsWith(normQ) ? 0 : 1;
+      if (aStarts !== bStarts) return aStarts - bStarts;
+      return aNorm.localeCompare(bNorm, "ar");
+    });
+
+    return matched.slice(0, 12);
+  })();
 
   // Easter Egg
   const [showEasterEgg, setShowEasterEgg] = useState(false);
@@ -1475,28 +1590,16 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
   };
 
   // --- MANUAL LOGIC ---
-  const handleManualSearch = async () => {
-    let code = searchInput.trim();
-    if (!code) return;
-    
-    code = extractStudentCode(code);
-
-    if (code.match(/^#(.*?)#$/)) {
-      vibrateSuccess();
-      await triggerEasterEgg(code.match(/^#(.*?)#$/)![1]);
-      setSearchInput("");
-      return;
-    }
-
+  const proceedWithManualStudent = async (student: any) => {
+    if (!student || !course?.id) return;
+    setShowManualSuggestions(false);
     setSearchingManual(true);
-    const student = await checkStudentLocalOrGlobal(code);
-    
-    if (student) {
+    try {
       let { data: ex }: { data: any } = await supabase.from("evaluations")
         .select("id, score, photo_url, created_at").eq("course_id", course.id).eq("student_id", student.id).eq("project_name", selectedProject?.name).maybeSingle();
 
-      // فحص تسليمات بوابة الطلاب لجلب الصور ومراحل العمل
-      const { data: sub } = await supabase.from("student_submissions")
+      // فحص تسليمات بوابة الطلاب لجلب الصور ومراحل العمل (عبر student_submissions_lite لتوفير Egress)
+      const { data: sub } = await supabase.from("student_submissions_lite")
         .select("images, created_at, score")
         .eq("course_id", course.id)
         .eq("student_code", student.student_code)
@@ -1541,12 +1644,51 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
       setTargetStudent({ ...student, attCount, evalRecord: ex });
       setManualScore(mergedNumericScore !== null ? mergedNumericScore.toString() : "");
       setTimeout(() => document.getElementById("manualGradeInput")?.focus(), 100);
+    } finally {
+      setSearchingManual(false);
+    }
+  };
+
+  const handleManualSearch = async () => {
+    const raw = searchInput.trim();
+    if (!raw) return;
+
+    // إذا كتب المستخدم حروفاً من الاسم نبحث في نطاق طلاب هذا المقرر فقط
+    if (/[\u0600-\u06FFa-zA-Z]/.test(raw) && !raw.startsWith("#")) {
+      if (manualNameSuggestions.length === 1) {
+        await proceedWithManualStudent(manualNameSuggestions[0]);
+        return;
+      }
+      if (manualNameSuggestions.length > 1) {
+        setShowManualSuggestions(true);
+        return;
+      }
+      setTargetStudent(null);
+      vibrateError();
+      alert("لم يتم العثور على طالب بهذا الاسم داخل نطاق هذا المقرر.");
+      return;
+    }
+
+    let code = extractStudentCode(raw);
+
+    if (code.match(/^#(.*?)#$/)) {
+      vibrateSuccess();
+      await triggerEasterEgg(code.match(/^#(.*?)#$/)![1]);
+      setSearchInput("");
+      return;
+    }
+
+    setSearchingManual(true);
+    const student = await checkStudentLocalOrGlobal(code);
+
+    if (student) {
+      await proceedWithManualStudent(student);
     } else {
       setTargetStudent(null);
       vibrateError();
       alert("لم يتم العثور على طالب بهذا الكود.");
+      setSearchingManual(false);
     }
-    setSearchingManual(false);
   };
 
   const saveManualEvaluation = async () => {
@@ -2010,26 +2152,107 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
               </select>
             </div>
 
-            <div style={{ display: "flex", gap: "8px", marginBottom: "14px" }}>
-              <input
-                id="manualSearchInput"
-                type="text"
-                inputMode="numeric"
-                placeholder="أدخل كود الطالب..."
-                value={searchInput}
-                onChange={e => setSearchInput(e.target.value)}
-                onKeyDown={e => { if (e.key === 'Enter') handleManualSearch(); }}
-                className="tabular-nums"
-                style={{ flex: 1, padding: "10px 12px", background: "var(--bg-deep)", border: "1px solid var(--border-light)", borderRadius: "8px", color: "var(--text)", fontSize: "15px", textAlign: "center", outline: "none", margin: 0 }}
-              />
-              <button
-                type="button"
-                onClick={handleManualSearch}
-                disabled={searchingManual}
-                style={{ width: "auto", margin: 0, background: "var(--primary)", color: "#ffffff", border: "1px solid var(--primary)", padding: "0 18px", borderRadius: "8px", fontWeight: 500, fontSize: "13px", cursor: "pointer" }}
-              >
-                {searchingManual ? "..." : "بحث"}
-              </button>
+            <div style={{ position: "relative", marginBottom: "14px" }}>
+              <div style={{ display: "flex", gap: "8px" }}>
+                <input
+                  id="manualSearchInput"
+                  type="text"
+                  inputMode="text"
+                  placeholder="أدخل كود الطالب أو حروف من الاسم..."
+                  value={searchInput}
+                  onFocus={() => setShowManualSuggestions(true)}
+                  onChange={(e) => {
+                    setSearchInput(e.target.value);
+                    setShowManualSuggestions(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleManualSearch();
+                    if (e.key === "Escape") setShowManualSuggestions(false);
+                  }}
+                  className="tabular-nums"
+                  style={{ flex: 1, padding: "10px 12px", background: "var(--bg-deep)", border: "1px solid var(--border-light)", borderRadius: "8px", color: "var(--text)", fontSize: "14px", textAlign: "center", outline: "none", margin: 0 }}
+                />
+                <button
+                  type="button"
+                  onClick={handleManualSearch}
+                  disabled={searchingManual}
+                  style={{ width: "auto", margin: 0, background: "var(--primary)", color: "#ffffff", border: "1px solid var(--primary)", padding: "0 18px", borderRadius: "8px", fontWeight: 500, fontSize: "13px", cursor: "pointer" }}
+                >
+                  {searchingManual ? "..." : "بحث"}
+                </button>
+              </div>
+
+              {showManualSuggestions && manualNameSuggestions.length > 0 && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: "calc(100% + 6px)",
+                    left: 0,
+                    right: 0,
+                    background: "var(--surface)",
+                    border: "1px solid var(--border-light)",
+                    borderRadius: "10px",
+                    boxShadow: "0 10px 25px rgba(0, 0, 0, 0.35)",
+                    maxHeight: "240px",
+                    overflowY: "auto",
+                    zIndex: 50,
+                    direction: "rtl",
+                  }}
+                >
+                  <div style={{ padding: "6px 12px", fontSize: "11px", color: "var(--text-muted)", borderBottom: "1px solid var(--border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <span>اقتراحات من طلاب المقرر ({manualNameSuggestions.length})</span>
+                    <button
+                      type="button"
+                      onClick={() => setShowManualSuggestions(false)}
+                      style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", padding: 0, margin: 0, width: "auto", fontSize: "11px" }}
+                    >
+                      إخفاء
+                    </button>
+                  </div>
+                  {manualNameSuggestions.map((st) => {
+                    const isPending = String(st.student_code || "").toUpperCase().startsWith("PENDING-");
+                    const isMakeupRow = st.isMakeup || st.section === "تخلفات";
+                    return (
+                      <div
+                        key={st.id}
+                        onClick={() => {
+                          setSearchInput(st.full_name || "");
+                          proceedWithManualStudent(st);
+                        }}
+                        style={{
+                          padding: "9px 12px",
+                          borderBottom: "1px solid var(--border)",
+                          cursor: "pointer",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: "8px",
+                          transition: "background 0.12s",
+                        }}
+                        onMouseOver={(e) => (e.currentTarget.style.background = "var(--surface-hover)")}
+                        onMouseOut={(e) => (e.currentTarget.style.background = "transparent")}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: "13px", fontWeight: 600, color: "var(--text)", display: "flex", alignItems: "center", gap: "6px", flexWrap: "wrap" }}>
+                            <span>{st.full_name}</span>
+                            {isMakeupRow && (
+                              <span style={{ background: "rgba(244, 63, 94, 0.14)", color: "#fda4af", border: "1px solid rgba(244, 63, 94, 0.3)", fontSize: "10px", padding: "1px 5px", borderRadius: "4px", fontWeight: 500 }}>
+                                تخلفات
+                              </span>
+                            )}
+                          </div>
+                          <div className="tabular-nums" style={{ fontSize: "11px", color: "var(--text-muted)", marginTop: "2px" }}>
+                            {isPending ? "بدون كود" : `كود: ${st.student_code}`} • سكشن: {st.section || "عام"}
+                          </div>
+                        </div>
+                        <span style={{ fontSize: "11px", color: "var(--accent-ink)", fontWeight: 600, whiteSpace: "nowrap" }}>
+                          تقييم ←
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             {targetStudent && selectedProject && (
