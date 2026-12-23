@@ -203,17 +203,20 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
         : null;
 
       const getSecFor = (s: any, cObj: any = courseData) => {
+        const isExplicitMakeup = Array.isArray(cObj?.makeup_students) && cObj.makeup_students.includes(s.id);
         const ov = cObj?.student_section_overrides?.[s.id];
         if (ov !== undefined && ov !== null && String(ov).trim() !== "") return String(ov).trim();
+        if (isExplicitMakeup) return "تخلفات";
         return s.section ? String(s.section).trim() : "تخلفات";
       };
 
       const allStudents = [...studentsDataList, ...(makeupRes.data || [])]
         .filter((s: any, index: number, self: any[]) => {
-          if (s.is_active === false) return false;
+          const isExplicitMakeup = makeupIds.includes(s.id);
+          if (s.is_active === false && !isExplicitMakeup) return false;
           if (excluded.includes(s.id)) return false;
           if (index !== self.findIndex((t) => t.id === s.id)) return false;
-          if (courseSections && !makeupIds.includes(s.id)) {
+          if (courseSections && !isExplicitMakeup) {
             const sSec = getSecFor(s, courseData);
             if (!courseSections.includes(sSec)) return false;
           }
@@ -425,8 +428,10 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
   };
 
   const getEffectiveSection = (s: any) => {
+    const isExplicitMakeup = Array.isArray(course?.makeup_students) && course.makeup_students.includes(s.id);
     const ov = course?.student_section_overrides?.[s.id];
     if (ov !== undefined && ov !== null && String(ov).trim() !== "") return String(ov).trim();
+    if (isExplicitMakeup) return "تخلفات";
     return s.section ? String(s.section).trim() : "تخلفات";
   };
 
