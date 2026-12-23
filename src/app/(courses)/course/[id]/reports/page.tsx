@@ -264,7 +264,7 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
       // Generate Weeks List & bound Attendance based on official term start & end dates from public settings
       if (courseData) {
         const systemTerms = systemTermsRes;
-        const bounds = resolveOfficialTermBounds(systemTerms, courseData.created_at);
+        const bounds = resolveOfficialTermBounds(systemTerms, courseData.created_at, undefined, courseData.teacher_id);
         const termStart = new Date(bounds.termStartWeekSaturday);
 
         const lastWeekFriday = new Date(bounds.effectiveLastWeekSaturday);

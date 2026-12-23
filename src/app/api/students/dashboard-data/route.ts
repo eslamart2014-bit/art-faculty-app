@@ -326,7 +326,7 @@ export async function GET(request: Request) {
 
     // 6. تجميع الحضور لكل مقرر مع تنسيق التواريخ التفصيلية وبيانات أستاذ المقرر (مقيدة بتاريخ نهاية الترم الرسمي)
     const attendanceByCourse = matchedCourses.map((course: any) => {
-      const courseBounds = resolveOfficialTermBounds(sysSettings, course.created_at);
+      const courseBounds = resolveOfficialTermBounds(sysSettings, course.created_at, undefined, course.teacher_id);
       const lastWeekEnd = new Date(courseBounds.effectiveLastWeekSaturday);
       lastWeekEnd.setDate(lastWeekEnd.getDate() + 6);
       const maxOfficialDateStr = courseBounds.termEnd ? formatLocalDateKey(lastWeekEnd) : null;

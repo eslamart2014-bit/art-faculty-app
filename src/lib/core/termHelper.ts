@@ -62,6 +62,11 @@ export function getSaturdayOfWeek(dt: Date): Date {
   return d;
 }
 
+// استثناءات خاصة بنهاية الترم الأول لعضو هيئة تدريس محدد دون التأثير على باقي النظام
+const TEACHER_TERM1_END_OVERRIDES: Record<string, string> = {
+  "79047933-b7bd-4f4d-991e-adb5a11df912": "2026-12-18", // د. إسراء إبراهيم علي
+};
+
 /**
  * Computes official term start/end boundaries and caps automatic week generation
  * strictly at term1_end (or term2_end) so no phantom weeks/sections are generated
@@ -70,8 +75,20 @@ export function getSaturdayOfWeek(dt: Date): Date {
 export function resolveOfficialTermBounds(
   systemTerms?: SystemTermsConfig | null,
   courseCreatedAtInput?: string | Date | null,
-  nowInput?: Date
+  nowInput?: Date,
+  courseTeacherId?: string | null
 ): OfficialTermBounds {
+  const effectiveSystemTerms: SystemTermsConfig | null | undefined = (() => {
+    if (!systemTerms || !courseTeacherId) return systemTerms;
+    const overrideEnd = TEACHER_TERM1_END_OVERRIDES[String(courseTeacherId).trim()];
+    if (!overrideEnd) return systemTerms;
+    const currentEnd = systemTerms.term1_end ? String(systemTerms.term1_end).slice(0, 10) : "";
+    if (!currentEnd || currentEnd < overrideEnd) {
+      return { ...systemTerms, term1_end: overrideEnd };
+    }
+    return systemTerms;
+  })();
+
   const now = nowInput ? new Date(nowInput) : new Date();
   const today = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
   const currentWeekSaturday = getSaturdayOfWeek(today);
@@ -82,10 +99,10 @@ export function resolveOfficialTermBounds(
       ? new Date(courseCreatedRaw.getFullYear(), courseCreatedRaw.getMonth(), courseCreatedRaw.getDate(), 0, 0, 0, 0)
       : null;
 
-  const t1s = parseLocalDateOnly(systemTerms?.term1_start);
-  const t1e = parseLocalDateOnly(systemTerms?.term1_end);
-  const t2s = parseLocalDateOnly(systemTerms?.term2_start);
-  const t2e = parseLocalDateOnly(systemTerms?.term2_end);
+  const t1s = parseLocalDateOnly(effectiveSystemTerms?.term1_start);
+  const t1e = parseLocalDateOnly(effectiveSystemTerms?.term1_end);
+  const t2s = parseLocalDateOnly(effectiveSystemTerms?.term2_start);
+  const t2e = parseLocalDateOnly(effectiveSystemTerms?.term2_end);
 
   let activeTerm: 1 | 2 | null = null;
   let termStart: Date;

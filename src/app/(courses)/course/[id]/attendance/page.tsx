@@ -144,7 +144,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
     : fallbackStudents;
 
   const initCachedTerms = initialAttCache?.systemTerms || (typeof window !== 'undefined' ? getLocalCache("cached_system_settings") : null) || null;
-  const initTermBounds = resolveOfficialTermBounds(initCachedTerms, currentCourse?.created_at);
+  const initTermBounds = resolveOfficialTermBounds(initCachedTerms, currentCourse?.created_at, undefined, currentCourse?.teacher_id);
   const initialWeekKey = getTodayLocalDateStr(initTermBounds.effectiveLastWeekSaturday);
   const initialWeekAttendance =
     initialAttCache?.weekKey === initialWeekKey
@@ -270,7 +270,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
     };
   }, []);
 
-  const activeTermBounds = resolveOfficialTermBounds(systemTerms, course?.created_at);
+  const activeTermBounds = resolveOfficialTermBounds(systemTerms, course?.created_at, undefined, course?.teacher_id);
   const currentWeekKey = getTodayLocalDateStr(activeTermBounds.effectiveLastWeekSaturday);
   const [selectedWeekKey, setSelectedWeekKey] = useState<string>(initialWeekKey);
 
@@ -278,7 +278,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
   const [totalWeeksCount, setTotalWeeksCount] = useState(0);
 
   const generateWeeks = () => {
-    const bounds = resolveOfficialTermBounds(systemTerms, course?.created_at);
+    const bounds = resolveOfficialTermBounds(systemTerms, course?.created_at, undefined, course?.teacher_id);
     const termStart = new Date(bounds.termStartWeekSaturday);
     const effectiveEndWeekStart = new Date(bounds.effectiveLastWeekSaturday);
 
@@ -453,7 +453,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
           }
         }
 
-        const fetchedBounds = resolveOfficialTermBounds(termsData || systemTerms, courseData.created_at);
+        const fetchedBounds = resolveOfficialTermBounds(termsData || systemTerms, courseData.created_at, undefined, courseData.teacher_id);
         const lastWeekFriday = new Date(fetchedBounds.effectiveLastWeekSaturday);
         lastWeekFriday.setDate(lastWeekFriday.getDate() + 6);
         const maxOfficialDateStr = fetchedBounds.termEnd ? formatLocalDateKey(lastWeekFriday) : null;
