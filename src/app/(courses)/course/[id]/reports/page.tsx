@@ -173,17 +173,17 @@ export default function ReportsPage({ params }: { params: Promise<{ id: string }
       const courseData = courseRes.data;
       if (courseData) setCourse(courseData);
 
-      // Fetch all attendance, evaluations, and students with auto-pagination (bypasses 1000 rows limit)
+      // Fetch all attendance, evaluations, and students with deterministic ORDER BY id (prevents Postgres offset skips!)
       const [allAttendance, allEvaluations, allYearStudents, makeupRes, profileRes] = await Promise.all([
         fetchAllSupabaseRows((from, to) =>
-          supabase.from('attendance').select('student_id, date, status, course_id, id').eq('course_id', resolvedParams.id).range(from, to)
+          supabase.from('attendance').select('student_id, date, status, course_id, id').eq('course_id', resolvedParams.id).order('id', { ascending: true }).range(from, to)
         ),
         fetchAllSupabaseRows((from, to) =>
-          supabase.from('evaluations').select('*').eq('course_id', resolvedParams.id).range(from, to)
+          supabase.from('evaluations').select('*').eq('course_id', resolvedParams.id).order('id', { ascending: true }).range(from, to)
         ),
         courseData
           ? fetchAllSupabaseRows((from, to) =>
-              supabase.from('students').select('id, full_name, student_code, academic_year, section, is_active').eq('academic_year', courseData.academic_year).eq('is_active', true).range(from, to)
+              supabase.from('students').select('id, full_name, student_code, academic_year, section, is_active').eq('academic_year', courseData.academic_year).eq('is_active', true).order('id', { ascending: true }).range(from, to)
             )
           : Promise.resolve([]),
         courseData?.makeup_students?.length > 0

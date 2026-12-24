@@ -33,6 +33,7 @@ async function fetchAllStudentsIncludingInactive() {
     const { data, error } = await supabaseAdmin
       .from("students")
       .select("id, full_name, student_code, academic_year, section, is_active")
+      .order("id", { ascending: true })
       .range(from, from + 999);
     if (error) throw new Error(error.message);
     if (!data || data.length === 0) break;

@@ -511,6 +511,7 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
               .select("id, full_name, student_code, academic_year, section, is_active")
               .eq("academic_year", course.academic_year)
               .eq("is_active", true)
+              .order("id", { ascending: true })
               .range(from, to)
           ),
           makeupIds.length > 0
@@ -644,10 +645,10 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
             if (courseData.sections && Array.isArray(courseData.sections) && courseData.sections.length > 0) {
               q = q.in("section", courseData.sections);
             }
-            return q.range(from, to);
+            return q.order("id", { ascending: true }).range(from, to);
           }),
           fetchAllSupabaseRows((from, to) =>
-            supabase.from("evaluations").select("student_id, project_name, score").eq("course_id", courseData.id).range(from, to)
+            supabase.from("evaluations").select("student_id, project_name, score").eq("course_id", courseData.id).order("id", { ascending: true }).range(from, to)
           )
         ]),
         timeoutPromise
@@ -937,7 +938,7 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
           if (course.sections && Array.isArray(course.sections) && course.sections.length > 0) {
             q = q.in("section", course.sections);
           }
-          return q.range(from, to);
+          return q.order("id", { ascending: true }).range(from, to);
         }),
         fetchAllSupabaseRows((from, to) =>
           supabase
@@ -945,6 +946,7 @@ export default function EvaluationsPage({ params }: { params: Promise<{ id: stri
             .select("id, student_id, score, photo_url, created_at")
             .eq("course_id", course.id)
             .eq("project_name", proj.name)
+            .order("id", { ascending: true })
             .range(from, to)
         )
       ]);

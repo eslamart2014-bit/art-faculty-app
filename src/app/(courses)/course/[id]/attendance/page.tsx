@@ -397,6 +397,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
             .select("id, full_name, student_code, academic_year, section, is_active")
             .eq("academic_year", courseData.academic_year)
             .eq("is_active", true)
+            .order("id", { ascending: true })
             .range(from, to)
         );
 
@@ -420,6 +421,7 @@ export default function AttendancePage({ params }: { params: Promise<{ id: strin
             .eq("course_id", resolvedParams.id)
             .gte("date", wStartStr)
             .lte("date", wEndStr)
+            .order("id", { ascending: true })
             .range(from, to)
         );
 
